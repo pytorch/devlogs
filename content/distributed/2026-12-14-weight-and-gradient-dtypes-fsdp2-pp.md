@@ -22,6 +22,10 @@ tags: [distributed, fsdp, pipeline-parallelism, mixed-precision, torchtitan, mxf
 
 ## 2 Who Owns Each Dtype: Your Model vs. FSDP2 {#section-2}
 
+![Figure 1: One training step and its four knobs](/devlogs/images/distributed/grad_dtype_boundaries.png)
+
+<a id="figure-1"></a>**Figure 1:** One training step and its four knobs. Green: set by your model. Blue: used by `MixedPrecisionPolicy` only while unsharded. Grey: TorchTitan's DeepSeek-V3 (DSv3) values and `PrecisionConfig` fields ([Section 7](#section-7)).
+
 **Separate *storage* (master) precision from transient *compute and communication* precision.** PyTorch splits dtype ownership across two layers:
 
 - **Your `nn.Module` owns the storage dtypes and the optimizer boundary.** The plain PyTorch tensor attributes `param.dtype` and `param.grad_dtype` declare the sharded master weights and the optimizer-facing sharded gradients, matching single-device semantics whenever FSDP2 does not override them.
@@ -52,10 +56,6 @@ for module in (model[0], model[2], model):  # bottom-up: one unit per layer, the
 | G<sub>S</sub> | `param.grad_dtype` | your model | sharded gradient (optimizer input) | P<sub>S</sub> |
 
 **FSDP2 connects the two boundaries by setting the *unsharded* parameter's `grad_dtype`.** [Figure 1](#figure-1) walks through one step for either weight of [Listing 1](#listing-1): ① cast and all-gather, ② forward and backward, ③ reduce-scatter, ④ optimizer step. Custom layers ([Section 5](#section-5)), microbatch accumulation and pipelining ([Section 4](#section-4)), and single-device training follow the same contract.
-
-![Figure 1: One training step and its four knobs](/devlogs/images/distributed/grad_dtype_boundaries.png)
-
-<a id="figure-1"></a>**Figure 1:** One training step and its four knobs. Green: set by your model. Blue: used by `MixedPrecisionPolicy` only while unsharded. Grey: TorchTitan's DeepSeek-V3 (DSv3) values and `PrecisionConfig` fields ([Section 7](#section-7)).
 
 ## 3 Configuring Weight and Gradient Dtypes {#section-3}
 
@@ -131,6 +131,10 @@ fully_shard(model, mesh=dp_mesh, mp_policy=mp_policy)
 
 ## 4 Microbatch Gradient Accumulation and Pipeline Parallelism {#section-4}
 
+![Figure 2: Microbatch accumulation with BF16 compute and FP32 reduction](/devlogs/images/distributed/grad_dtype_pp_accum.png)
+
+<a id="figure-2"></a>**Figure 2:** Microbatch accumulation with BF16 compute and FP32 reduction. Extension-backed linears read a pinned FP32 `grad_dtype` and fuse accumulation into the GEMM. BF16 layers defer the upcast to `AccumulateGrad`; under pipelining schedules their first microbatch is widened by `post_backward`. A custom fused BF16 linear ([Listing 3](#listing-3)) follows lanes 2–3 on microbatch 1 and fuses microbatches 2+ into the FP32 `param.grad`.
+
 **Gradient accumulation keeps the running sum either sharded, in G<sub>S</sub>, or unsharded, in G<sub>C</sub>.** `set_requires_gradient_sync` decides which, whoever calls it: a training loop or a pipeline schedule. Either way, the reduce-scatter runs in G<sub>C</sub>. TorchTitan chooses with `parallelism.fsdp_defer_gradient_reduction` ([torchtitan #4658](https://github.com/pytorch/torchtitan/pull/4658)):
 
 - **Sharded accumulation (default): one reduce-scatter per microbatch, running sum in G<sub>S</sub>.** Every backward reduces: the unsharded gradient is reduce-scattered in G<sub>C</sub>, cast to G<sub>S</sub> (else P<sub>S</sub>), and added to the sharded `param.grad`. Weights and gradients go back to sharded after every microbatch, at the cost of one reduce-scatter per microbatch. A narrower G<sub>S</sub>, such as BF16, rounds the running sum; `param.grad_dtype = torch.float32` keeps it in FP32 ([Section 3.2](#section-3-2)).
@@ -146,10 +150,6 @@ fully_shard(model, mesh=dp_mesh, mp_policy=mp_policy)
 
 - **A microbatch's backward can see G<sub>C</sub> after its forward saw `None`.** Microbatches in flight share one unsharded parameter, so a backward sees G<sub>C</sub> if another microbatch's `post_backward` ran after its forward and no forward ran since. Autograd then casts, so `param.grad` is unchanged; a custom layer reads `grad_dtype` once, in forward ([Section 5](#section-5)).
 - **With default accumulation, microbatch 1's gradient starts the running sum.** Schedules turn sync off only right before each backward, so its forward gets `None`; with no running sum yet, `post_backward` widens its P<sub>C</sub> gradient to G<sub>C</sub>. Without pipelining, deferred accumulation turns sync off before the forward, so microbatch 1 gets G<sub>C</sub> ([Figure 2](#figure-2)).
-
-![Figure 2: Microbatch accumulation with BF16 compute and FP32 reduction](/devlogs/images/distributed/grad_dtype_pp_accum.png)
-
-<a id="figure-2"></a>**Figure 2:** Microbatch accumulation with BF16 compute and FP32 reduction. Extension-backed linears read a pinned FP32 `grad_dtype` and fuse accumulation into the GEMM. BF16 layers defer the upcast to `AccumulateGrad`; under pipelining schedules their first microbatch is widened by `post_backward`. A custom fused BF16 linear ([Listing 3](#listing-3)) follows lanes 2–3 on microbatch 1 and fuses microbatches 2+ into the FP32 `param.grad`.
 
 **Known limitation, not yet solved: split-backward schedules cannot fuse WGRAD accumulation in place.** Their weight gradients are still correct and still accumulate in G<sub>C</sub>; what they lose is the fused, in-place accumulation of [Section 5](#section-5). The Zero-Bubble schedules (`ScheduleInterleavedZeroBubble`, `ScheduleZBVZeroBubble`) and part of `ScheduleDualPipeV`'s chunks split each backward into an input pass and a later weight pass through `torch.autograd.grad` (`stage_backward_weight`), the dI/dW split that runs the autograd engine twice. Outside a forward and its backward, FSDP2 restores `grad_dtype` to G<sub>C</sub>, and autograd applies it in the engine ([Section 3.2](#section-3-2)), so the weight pass receives a G<sub>C</sub> `dw` and adds it into `weight.grad` separately. Because `torch.autograd.grad` never invokes `AccumulateGrad`, a custom backward that clears `weight.grad` and returns the buffer ([Listing 3](#listing-3)) would drop earlier microbatches, so TorchTitan disables `inplace_wgrad_accum` on any schedule with weight-only backward actions. Supporting the in-place protocol in the weight pass remains to be done.
 
