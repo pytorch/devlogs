@@ -1,7 +1,7 @@
 ---
 title: "Fused In-Place Gradient Accumulation in TorchTitan"
 date: 2026-12-16
-author: "Sanket Purandare (@sanketpurandare), Animesh Jain (@anijain2305), Driss Guessous (@drisspg), Tianyu Liu (@tianyu-l)"
+author: "Sanket Purandare (@sanketpurandare), Animesh Jain (@anijain2305), Driss Guessous (@drisspg), Ivan Kobzarev (@IvanKobzarev), Tianyu Liu (@tianyu-l)"
 tags: [torchtitan, distributed, autograd, performance, mxfp8, moe, pipeline-parallelism]
 ---
 
