@@ -41,10 +41,11 @@ To explain the memory plan for multiple CUDA Graphs, we group tensors into
 three categories (defined only for this post):
 
 1. **Persistent buffers.** Parameters, optimizer states, NCCL internal buffers,
-   and symmetric memory buffers. These are allocated during setup or eager
-   warmup and live for the entire run, so enabling CUDA Graphs does not change
-   when or where they are allocated and freed. (Graph capture also keeps static
-   input buffers alive for replay, which are small compared to model state.)
+   and symmetric memory buffers created and managed by PyTorch. These are
+   allocated during setup or eager warmup and live for the entire run, so
+   enabling CUDA Graphs does not change when or where they are allocated and
+   freed. (Graph capture also keeps static input buffers alive for replay,
+   which are small compared to model state.)
 2. **Intra-graph transient buffers.** Tensors created and freed within a single
    CUDA Graph, such as forward activations and intermediate tensors. We want
    different CUDA Graphs to reuse the same memory space for these buffers.
@@ -109,7 +110,10 @@ Pool sharing has two safety requirements and two efficiency requirements.
    Graph A finishes. For Category 3 tensors (`param.grad`), their values are
    still needed after forward/backward until the optimizer finishes reading
    them. Keeping a Python reference prevents any later capture from reusing and
-   overwriting that memory block while it is live.
+   overwriting that memory block while it is live. It does not prevent an
+   already captured graph from overwriting it. For example, if evaluation
+   shares storage with gradients, it must not run between backward and the
+   optimizer update.
 
 **Required to save memory (efficiency, not safety):**
 
@@ -147,8 +151,9 @@ correctness:
   `param.grad`. That assignment happens on the host (CPU), so CUDA Graph
   capture does not record it. On the next step, `zero_grad(set_to_none=True)`
   clears `param.grad`. Graph replay runs the captured GPU kernels, but it does
-  not re-run the host-side `param.grad = ...` assignment. The optimizer sees
-  `param.grad is None` and silently skips updating the parameters.
+  not re-run the host-side `param.grad = ...` assignment. An eager optimizer sees
+  `param.grad is None` and skips those parameters. An already captured
+  optimizer graph reads the recorded addresses directly.
 
 <img src="/devlogs/images/distributed/cudagraph_gradient_reuse.png" style="width: 100%; max-width: 100%;" alt="Figure 2: Why gradient borrowing needs both bookkeeping and current-stream allocation">
 <p style="text-align: center; color: var(--text-muted); font-size: 0.875rem; margin-top: -0.75rem;"><em>Figure 2: Why gradient borrowing needs both bookkeeping and current-stream allocation.</em></p>
@@ -220,48 +225,52 @@ allocator, as discussed in "How the CUDA Caching Allocator Reuses Memory." We
 did not see memory savings from `_AcceleratorGraphGradientState` alone because
 even eager execution could not reuse that memory across streams.
 
-Even with this fix enabled, note when gradient borrowing actually saves memory:
+In TorchTitan, gradient accumulation (GA) counts microbatch groups per
+optimizer step. A group is one microbatch without pipeline parallelism (PP),
+or one complete pipeline schedule with PP. Even with this fix enabled, note
+when gradient borrowing actually saves memory:
 
-- **Saves up to one full sharded-gradient copy:** gradient accumulation (GA) =
-  1, deferred gradient reduction (where FSDP waits until the last microbatch to
-  reduce gradients), and Pipeline Parallelism (which defers reduction to the
-  end of the schedule). In all three cases, sharded gradients are allocated
-  *after* the last forward's activation peak. Note that deferred gradient
+- **Saves up to one full sharded-gradient copy:** GA = 1 or deferred gradient
+  reduction (where FSDP waits until the last group to reduce gradients). PP
+  defers reduction within a schedule, not necessarily across schedules. In
+  both cases, sharded gradients are allocated *after* the last forward's
+  activation peak. Note that deferred gradient
   reduction itself keeps unsharded gradients live across microbatches and costs
   more memory overall than per-microbatch reduction (on Llama 3 8B with 4
   microbatches, deferred reduction still uses ~15 GiB more even after gradient
   borrowing), so only use deferral when your schedule or communication pattern
   already requires it.
-- **Cannot save gradient memory:** GA > 1 with per-microbatch reduction.
-  Sharded gradients created in microbatch 1 must stay live while microbatches
-  2..N run forward, so their lifetimes fundamentally overlap with activations.
+- **Cannot save gradient memory:** GA > 1 with reduction after each group.
+  Sharded gradients created in group 1 must stay live while groups 2..N run
+  forward, so their lifetimes fundamentally overlap with activations.
 
 #### Capturing the Entire Gradient Accumulation
 
-The distinction above directly motivates why TorchTitan captures all gradient
-accumulation microbatches in a single forward/backward graph by default
+The distinction above directly motivates why TorchTitan captures all
+microbatch groups in a single forward/backward graph by default
 (`accelerator_graph_per_microbatch_group=False`), rather than capturing one
-graph and replaying it per microbatch
+graph and replaying it per group
 (`accelerator_graph_per_microbatch_group=True`):
 
 1. **Enabling deferred reduction.** As mentioned above, `GA > 1` can only
-   borrow activation memory for sharded gradients when reduction is deferred to
-   the last microbatch (`fsdp_defer_gradient_reduction=True` or Pipeline
-   Parallelism). A single per-microbatch graph cannot run different work on the
-   last microbatch, so per-group capture does not support deferred gradient
-   reduction (losing gradient borrowing at `GA > 1`). By capturing the entire
-   gradient accumulation loop, we can enable deferred gradient reduction to
-   reduce communication.
-2. **Keeping gradients in the graph pool across microbatches.** On microbatch
-   1, `param.grad` is `None`, so FSDP2 assigns a newly allocated pool buffer.
-   On microbatches 2..N, `param.grad` is not `None`, so FSDP2 accumulates in
-   place (`+=`). A single per-microbatch graph cannot capture both Python
-   branches, so per-group capture must fall back to `set_to_none=False`,
-   leaving gradients in the normal pool from eager warmup. Capturing the full
-   accumulation loop keeps gradients inside the graph pool -- avoiding the
-   memory fragmentation cost from eager warmup (see the Muse Spark results
-   below) even under per-microbatch reduction, and preserving gradient
-   borrowing at `GA = 1` and under deferred reduction.
+   borrow activation memory for sharded gradients when reduction is deferred
+   to the last group
+   (`parallelism.storage_sharding.defer_gradient_reduction=True`). FSDP2
+   accumulates unsharded gradients until then. A single per-group graph cannot
+   run different work on the last group, so per-group capture does not support
+   deferred gradient reduction (losing gradient borrowing at `GA > 1`). By
+   capturing the entire gradient accumulation loop, we can enable deferred
+   gradient reduction to reduce communication.
+2. **Keeping gradients in the graph pool across microbatches.** With reduction
+   after each group, `param.grad` is `None` on group 1, so FSDP2 assigns a
+   newly allocated pool buffer. On groups 2..N, `param.grad` is not `None`, so
+   FSDP2 accumulates in place (`+=`). A single per-group graph cannot capture
+   both Python branches, so per-group capture must fall back to
+   `set_to_none=False`, leaving gradients in the normal pool from eager
+   warmup. Capturing the full accumulation loop keeps gradients inside the
+   graph pool -- avoiding the memory fragmentation cost from eager warmup (see
+   the Muse Spark results below) even under per-microbatch reduction, and
+   preserving gradient borrowing at `GA = 1` and under deferred reduction.
 
 ### Coordinating Training, Optimizer, and Evaluation Graphs
 
@@ -335,11 +344,10 @@ things (Llama 3 8B on 2x GB200, FSDP2, sequence length 8192, from PR #208170):
    communication stream vs. the current stream (FSDP's
    `set_reduce_buffers_in_current_stream`).
 2. **Which accumulation modes save memory:** test 1 microbatch (borrowing
-   works), PP2 with 4 microbatches (1F1B, which defers reduction so borrowing
-   works; on 2 GPUs `dp_shard = 1`, so the saving comes from moving single-rank
-   cast buffers to the current stream), and 4 microbatches with per-microbatch
-   reduction (gradients stay live across forwards, so borrowing cannot save
-   memory).
+   works), PP2 with 4 pipeline microbatches (one 1F1B schedule, `GA=1`; real
+   PP and simulated FSDP communication on a four-rank logical mesh with `pp=2`
+   and `dp_shard=2`), and 4 microbatches with per-microbatch reduction
+   (gradients stay live across forwards, so borrowing cannot save memory).
 3. **No throughput or numerics regression:** verify step time and bitwise
    identical loss and `grad_norm` with current-stream reduce buffers enabled.
 
@@ -349,8 +357,8 @@ things (Llama 3 8B on 2x GB200, FSDP2, sequence length 8192, from PR #208170):
 | 1 microbatch, `set_to_none=False` | 92.09 | 91.60 | -0.49 GiB |
 | 4 microbatches, `set_to_none=True` | 92.07 | 92.68 | +0.61 GiB |
 | 4 microbatches, `set_to_none=False` | 92.10 | 91.60 | -0.50 GiB |
-| PP2 (1F1B, 4 microbatches, `dp_shard=1`), `set_to_none=True` | 78.77 | 71.54 | -7.23 GiB |
-| PP2 (1F1B, 4 microbatches, `dp_shard=1`), `set_to_none=False` | 79.77 | 79.00 | -0.77 GiB |
+| PP2 (1F1B, 4 microbatches, simulated `dp_shard=2`), `set_to_none=True` | 78.77 | 71.54 | -7.23 GiB |
+| PP2 (1F1B, 4 microbatches, simulated `dp_shard=2`), `set_to_none=False` | 79.77 | 79.00 | -0.77 GiB |
 
 - Combining `_AcceleratorGraphGradientState` (`set_to_none=True`) with
   `set_reduce_buffers_in_current_stream(True)` saves 12.29 GiB at 1 microbatch
