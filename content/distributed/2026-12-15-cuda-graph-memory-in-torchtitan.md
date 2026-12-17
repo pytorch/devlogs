@@ -17,9 +17,8 @@ optimizer updates. Enabling CUDA Graphs brings two main challenges:
 This post covers the second challenge, using TorchTitan as a concrete case
 study. Many of the techniques here -- shared memory pools, gradient reference
 bookkeeping, and stream-aligned allocations -- came from discussions across
-PyTorch teams rather than any single project. Our goal is to write down what
-works, why it works, and the traps we hit so other PyTorch training frameworks
-can apply the same patterns.
+PyTorch teams. Our goal is to write down what works, why it works, and the
+traps we hit so other PyTorch training frameworks can apply the same patterns.
 
 ### GPU Memory Usage Challenge
 
@@ -132,20 +131,19 @@ Pool sharing has two safety requirements and two efficiency requirements.
 
 ### Gradients Management
 
-Category 3 (`param.grad`) creates a direct conflict between memory and
+Category 3 (`param.grad`) creates a direct conflict between memory saving and
 correctness:
 
 - **`zero_grad(set_to_none=False)` wastes memory.** Before capturing any CUDA
   Graph, TorchTitan runs eager warmup steps to initialize lazy state (such as
-  FSDP metadata, NCCL communicators, and optimizer moments). Because no graph
-  pool is active during eager warmup, those steps allocate gradient buffers in
-  the normal pool. With `set_to_none=False`, `zero_grad` zeroes those buffers
-  in place instead of freeing them. Later during capture, because gradient
-  tensors already exist, FSDP2 still allocates reduce-scatter outputs in the
-  graph pool and accumulates (`+=`) into those normal-pool gradient buffers. As
-  a result, the gradient tensors stay in the normal pool through forward,
-  backward, optimizer, and evaluation, and the graph pool cannot reuse their
-  storage for activations (Figure 2A).
+  FSDP metadata, NCCL communicators, and optimizer moments). During eager
+  warmup, backward allocates gradient buffers. With `set_to_none=False`,
+  `zero_grad` zeroes those buffers in place instead of freeing them. Later
+  during capture, because gradient tensors already exist, FSDP2 still
+  allocates reduce-scatter outputs and accumulates (`+=`) into those existing
+  gradient buffers. As a result, those gradient buffers exist through forward,
+  backward, optimizer, and evaluation, and the CUDA caching allocator cannot
+  reuse their storage for activations (Figure 2A).
 - **Naive `zero_grad(set_to_none=True)` breaks training.** During capture,
   autograd allocates each gradient in the graph pool and assigns it to
   `param.grad`. That assignment happens on the host (CPU), so CUDA Graph
@@ -186,11 +184,11 @@ In short, `_AcceleratorGraphGradientState` repeats the `param.grad` assignment
 that CUDA Graph replay skips. Because `param.grad` is `None` when capture
 starts, backward allocates the gradients from the shared graph pool *after*
 forward activations have been freed. We call this **gradient borrowing**
-(defined only for this post): gradients allocated during backward borrow memory
-blocks freed by forward activations inside the shared pool, instead of holding
-a separate permanent gradient buffer. At replay, forward kernels write
-activations and backward kernels write fresh gradients to the same address
-range with no zeroing kernel needed.
+(defined only for the purpose of this discussion): gradients allocated during
+backward borrow memory blocks freed by forward activations inside the shared
+pool, instead of holding a separate permanent gradient buffer. At replay,
+forward kernels write activations and backward kernels write fresh gradients
+to the same address range.
 
 #### FSDP2 Stream Issue
 
@@ -216,9 +214,7 @@ We added an opt-in upstream PyTorch API,
 ([pytorch/pytorch#208170](https://github.com/pytorch/pytorch/pull/208170)), to
 allocate the reduce-scatter output and cast/padding buffers on the current
 (compute) stream while keeping stream safety via event waits instead of
-`record_stream`, with a follow-up PR
-([pytorch/pytorch#208687](https://github.com/pytorch/pytorch/pull/208687)) to
-enable it by default (Figure 2C).
+`record_stream` (Figure 2C).
 
 Note that this issue and its fix are general to PyTorch's CUDA caching
 allocator, as discussed in "How the CUDA Caching Allocator Reuses Memory." We
@@ -230,47 +226,41 @@ optimizer step. A group is one microbatch without pipeline parallelism (PP),
 or one complete pipeline schedule with PP. Even with this fix enabled, note
 when gradient borrowing actually saves memory:
 
-- **Saves up to one full sharded-gradient copy:** GA = 1 or deferred gradient
-  reduction (where FSDP waits until the last group to reduce gradients). PP
-  defers reduction within a schedule, not necessarily across schedules. In
-  both cases, sharded gradients are allocated *after* the last forward's
-  activation peak. Note that deferred gradient
-  reduction itself keeps unsharded gradients live across microbatches and costs
-  more memory overall than per-microbatch reduction (on Llama 3 8B with 4
-  microbatches, deferred reduction still uses ~15 GiB more even after gradient
-  borrowing), so only use deferral when your schedule or communication pattern
-  already requires it.
-- **Cannot save gradient memory:** GA > 1 with reduction after each group.
-  Sharded gradients created in group 1 must stay live while groups 2..N run
-  forward, so their lifetimes fundamentally overlap with activations.
+- **Saves up to one full sharded-gradient copy:** GA (gradient accumulation) =
+  1 or deferred gradient reduction (where FSDP waits until the last group to
+  reduce gradients). PP defers reduction within a schedule, not necessarily
+  across schedules. In both cases, sharded gradients are allocated *after* the
+  last forward's activation peak. Note that deferred gradient reduction itself
+  keeps unsharded gradients live across microbatches and costs more memory
+  overall than per-microbatch reduction (on Llama 3 8B with 4 microbatches,
+  deferred reduction still uses ~15 GiB more even after gradient borrowing),
+  so only use deferral when your schedule or communication pattern already
+  requires it.
+- **Cannot save gradient memory:** GA > 1 with gradient reduction after each
+  group. Sharded gradients created in group 1 must stay live while groups 2..N
+  run forward, so their lifetimes fundamentally overlap with activations.
 
 #### Capturing the Entire Gradient Accumulation
 
 The distinction above directly motivates why TorchTitan captures all
-microbatch groups in a single forward/backward graph by default
-(`accelerator_graph_per_microbatch_group=False`), rather than capturing one
-graph and replaying it per group
-(`accelerator_graph_per_microbatch_group=True`):
+microbatch groups for a gradient accumulation loop in a single CUDA Graph by
+default, rather than capturing one graph and replaying it per microbatch
+group:
 
 1. **Enabling deferred reduction.** As mentioned above, `GA > 1` can only
-   borrow activation memory for sharded gradients when reduction is deferred
-   to the last group
-   (`parallelism.storage_sharding.defer_gradient_reduction=True`). FSDP2
-   accumulates unsharded gradients until then. A single per-group graph cannot
-   run different work on the last group, so per-group capture does not support
-   deferred gradient reduction (losing gradient borrowing at `GA > 1`). By
+   borrow activation memory for sharded gradients when gradient reduction is
+   deferred to the last group. FSDP2 accumulates unsharded gradients until
+   then. A single per-group graph cannot run different work on the last group,
+   so per-group capture does not support deferred gradient reduction. By
    capturing the entire gradient accumulation loop, we can enable deferred
    gradient reduction to reduce communication.
-2. **Keeping gradients in the graph pool across microbatches.** With reduction
-   after each group, `param.grad` is `None` on group 1, so FSDP2 assigns a
-   newly allocated pool buffer. On groups 2..N, `param.grad` is not `None`, so
-   FSDP2 accumulates in place (`+=`). A single per-group graph cannot capture
-   both Python branches, so per-group capture must fall back to
-   `set_to_none=False`, leaving gradients in the normal pool from eager
-   warmup. Capturing the full accumulation loop keeps gradients inside the
-   graph pool -- avoiding the memory fragmentation cost from eager warmup (see
-   the Muse Spark results below) even under per-microbatch reduction, and
-   preserving gradient borrowing at `GA = 1` and under deferred reduction.
+2. **Keeping gradients in the graph pool across microbatches.** With gradient
+   reduction after each group, `param.grad` is `None` on group 1, so FSDP2
+   assigns a newly allocated pool buffer. On groups 2..N, `param.grad` is not
+   `None`, so FSDP2 accumulates in place (`+=`). A single per-group graph
+   cannot capture both Python branches, so per-group capture must fall back to
+   `set_to_none=False`, losing the ability to use gradient borrowing.
+   Capturing the full accumulation loop allows us to set `set_to_none=True`.
 
 ### Coordinating Training, Optimizer, and Evaluation Graphs
 
@@ -282,27 +272,28 @@ two peak-memory issues (Figure 3).
 
 1. **No overlap between warmup and capture (capture gate).** Training and
    optimizer each run two eager warmup steps -- the first creates lazy state
-   such as Adam moments and FSDP metadata, and the second stabilizes the memory
-   pattern. Evaluation has no backward pass or optimizer state, so it needs
-   only one eager warmup pass. If evaluation captured right after step 1, its
-   graph pool would stay reserved while step 2 ran eager training warmup in the
-   normal pool, spiking peak memory by the size of the entire evaluation pool
-   (Figure 3, top). When evaluation capture is enabled, TorchTitan enforces the
-   no-overlap rule from *Shared Memory Pool* with a capture gate that holds off
-   all captures until every registered wrapper (training, eval, optimizer)
-   finishes warmup.
+   such as Adam moments and FSDP metadata, and the second stabilizes the
+   memory usage pattern. Evaluation has no backward pass or optimizer state,
+   so it needs only one eager warmup pass. If evaluation captured right after
+   step 1, its graph pool would stay reserved while step 2 ran eager training
+   warmup in the normal pool, spiking peak memory by the size of the entire
+   evaluation pool (Figure 3, top). When evaluation capture is enabled,
+   TorchTitan enforces the no-overlap rule from *Shared Memory Pool* with a
+   capture gate that holds off all captures until every registered wrapper
+   (training, eval, optimizer) finishes warmup.
 2. **Eval-first capture order.** Once gradients live on the compute stream,
    `_AcceleratorGraphGradientState` keeps them referenced until teardown. If
-   evaluation is captured *after* training, those live gradient blocks can stay
-   off-limits and fragment the compute bucket into smaller holes (Figure 3,
-   bottom). Capturing evaluation *first* frees all evaluation intermediate
+   evaluation is captured *after* training, those live gradient blocks can
+   stay off-limits and fragment the compute bucket into smaller holes (Figure
+   3, bottom). Capturing evaluation *first* frees all evaluation intermediate
    tensors before training allocates gradients, so evaluation buffers and
    gradients share the same address range cleanly. This is safe at replay
    because evaluation only runs after the optimizer finishes, when gradient
-   values are no longer needed (Figure 1). In our Llama 3 8B and Muse Glimmer
-   30B runs, evaluation buffers were small enough to fit into the remaining
-   holes either way, so eval-first is implemented as a defensive default for
-   workloads with larger evaluation buffers.
+   values are no longer needed (Figure 1).
+
+Note that some of the restrictions, especially the capture gate, may not exist
+if we use the same memory pool for warmup. As mentioned earlier, we will
+investigate this later.
 
 ## Results
 
@@ -376,11 +367,7 @@ things (Llama 3 8B on 2x GB200, FSDP2, sequence length 8192, from PR #208170):
 Setup: Llama 3 8B (real FSDP2 on 2x GB200, sequence length 8192) and Muse
 Glimmer 30B (1x GB200 using fake process groups for 8-way FSDP2, sequence
 length 16384, full activation checkpointing), measured with
-`set_reduce_buffers_in_current_stream(False)` (steady-state and pool-size
-savings do not depend on `set_reduce_buffers_in_current_stream`; on Llama with
-current-stream reduce buffers enabled, eager warmup sets the 79.31 GiB peak, so
-the peak saving narrows to 1.59 GiB while the steady-state and pool-size
-savings remain 4.12 GiB).
+`set_reduce_buffers_in_current_stream(False)`.
 
 | Variant | Llama 3 8B: peak / steady (GiB) | Muse Glimmer 30B: peak / steady (GiB) |
 | --- | --- | --- |
