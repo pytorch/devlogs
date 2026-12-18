@@ -17,7 +17,7 @@ In RL, everything hinges on the logprobs coming out of the LM head. The trainer 
 
 ![RL pass rate against thousands of GPU hours: the fp32 LM head run keeps rising toward a fitted ceiling of 0.61, the default run levels off at 0.52](/devlogs/images/distributed/himidlo_scalerl_pass_rate.png)
 
-*Figure 1: With an fp32 LM head, ScaleRL's RL run keeps improving after the default run levels off.*
+*Figure 1: With an fp32 LM head, ScaleRL's RL run keeps improving after the default run levels off. Redrawn from Figure 5(b) of the [ScaleRL paper](https://arxiv.org/abs/2510.13786) (Khatri et al., [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)).*
 
 Meanwhile, every other matmul in the model (projections, grouped matmuls, and so on) runs in bf16, MXFP8, or, more recently, even [NVFP4](https://thinkingmachines.ai/blog/end-to-end-4-bit-training/). Before this effort, TorchTitan simply ran these two as fp32 matmuls. This post is about why that was slow, and how we arrived at a new belief: **autograd.Function is a feature, not a hack**!
 
@@ -124,7 +124,7 @@ That's a loss on both fronts. The downcast throws away precision the accumulator
 
 How do we fix it? Yup, you guessed it: `autograd.Function`.
 
-We own the backward, so we simply never downcast (the bottom half of the figure). The first microbatch writes the gemm's fp32 accumulator straight out with `mm(out_dtype=grad_dtype)`, and later microbatches add it directly into the running fp32 gradient with `addmm(out=param.grad)`. No downcast, no upcast, no temporary. Please look at the [mxfp8 blog](https://docs.pytorch.org/devlogs/distributed/2026-11-12-mxfp8-in-torchtitan/) for more background on PP + FSDP composability.
+We own the backward, so we simply never downcast (the bottom half of the figure). The first microbatch writes the gemm's fp32 accumulator straight out with `mm(out_dtype=grad_dtype)`, and later microbatches add it directly into the running fp32 gradient with `addmm(out_dtype=grad_dtype, out=param.grad)`. No downcast, no upcast, no temporary. Please look at the [mxfp8 blog](https://docs.pytorch.org/devlogs/distributed/2026-11-12-mxfp8-in-torchtitan/) for more background on PP + FSDP composability.
 
 ## Putting It Together - RouterGateLinear
 
@@ -157,7 +157,7 @@ So to be accurate, we just need 3 gemms instead of 9. We call the three pieces `
 - **Router: 3 gemms** (`hi+mid+lo`). Each value of `dx` adds up only 128-256 products: the split is its main error, and `lo` cuts it ~7x. On the small router, this is cheap.
 - **LM head: 2 gemms** (`hi+mid`). Each value of `dx` adds up 248k products, and that long fp32 sum loses far more than `lo` adds back. Here `lo` does not improve `dW` error (7.41e-5 vs 7.39e-5) and adds 54 ms to the 145.1 ms microbatch (198.7 vs 145.1 ms, Figure 13).
 
-**Round, Don't chop:** We can further improve accuracy a bit by how we cut `dy` into pieces. One way is to truncate: each piece keeps its exact 8 bits, as in Figure 6. A better alternative is to round, which means that mid is not exactly the 8 intermediate bits, but the nearest bf16 to what (dy - hi) missed. On our LM head's `dW`, this trick reduces the error by 12%.
+**Round, Don't chop:** We can further improve accuracy a bit by how we cut `dy` into pieces. One way is to truncate: each piece keeps its exact 8 bits, as in Figure 6. A better alternative is to round, which means that `mid` is not exactly the 8 intermediate bits, but the nearest bf16 to what `hi` missed (`dy - hi`). On our LM head's `dW`, this trick reduces the error by 12%.
 
 ```python
 hi  = bf16(dy)             # nearest bf16 to dy
