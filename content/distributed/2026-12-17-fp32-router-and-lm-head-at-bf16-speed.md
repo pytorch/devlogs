@@ -69,7 +69,7 @@ Each has one fp32 operand. A common approach stops right here: it keeps Figure 4
 
 *Figure 6: An fp32 number is exactly the sum of three bf16 pieces.*
 
-That gives us a knob. The nine products have very different magnitudes: `a0*b0` carries the top bits, while `a2*b2` is 2<sup>-32</sup> smaller and barely registers. So one can also drop the smallest terms and trade accuracy for speed (BF16x3, BF16x6), or keep all nine (BF16x9). Here is how the pieces flow, with each tile shaded by the variant that first keeps it:
+Split both inputs of a gemm this way, A = a0 + a1 + a2 and B = b0 + b1 + b2, and A @ B becomes nine bf16 gemms, one per pair. That gives us a knob. The nine products have very different magnitudes: `a0*b0` carries the top bits, while `a2*b2` is 2<sup>-32</sup> smaller and barely registers. So one can also drop the smallest terms and trade accuracy for speed (BF16x3, BF16x6), or keep all nine (BF16x9). Here is how the pieces flow, with each tile shaded by the variant that first keeps it:
 
 ![BF16x9: A and B are each split into three bf16 pieces; the 3x3 grid of bf16 gemms runs from a0 times b0, the largest, to a2 times b2, about 2^-32 smaller; BF16x3 keeps 3 tiles, BF16x6 keeps 6, BF16x9 keeps all 9](/devlogs/images/distributed/himidlo_bf16x9_grid.png)
 
@@ -77,7 +77,7 @@ That gives us a knob. The nine products have very different magnitudes: `a0*b0` 
 
 Tensor cores are so disproportionately fast that even all 9 bf16 gemms can beat 1 fp32 gemm. This is the BF16x9 trick, and PyTorch recently got kernels for it on Blackwell, thanks to Driss Guessous. (We will come back to this grid later on)
 
-But this has a consequence. We now need something like
+But a bf16 forward with an fp32 output has a consequence. We now need something like
 
 ```python
 y = torch.mm(bf16_x, bf16_weight.T, out_dtype=torch.float32)
@@ -110,7 +110,7 @@ This was a turning point in how the TorchTitan team thought about it. We had tre
 
 ## The Downcast You Didn't Ask For - param.grad_dtype
 
-Earlier I mentioned regular bf16 gemms were fine with plain `torch.matmul`, no `autograd.Function` needed. But we spotted an accuracy and performance opportunity hiding right there, in the weight gradients.
+Earlier we said regular bf16 gemms were fine with plain `torch.matmul`, no `autograd.Function` needed. But we spotted an accuracy and performance opportunity hiding right there, in the weight gradients.
 
 In training, we want weight gradients in fp32 even though the all-gathered weight is bf16 (the master copy is fp32, but compute runs in bf16). PyTorch now supports this through `param.grad_dtype`, which lets `param.dtype` and `param.grad_dtype` differ (thanks to Jeffrey Wan for this core feature and Wei Feng for integrating it in FSDP2).
 
@@ -124,7 +124,7 @@ That's a loss on both fronts. The downcast throws away precision the accumulator
 
 How do we fix it? Yup, you guessed it: `autograd.Function`.
 
-We own the backward, so we simply never downcast (the bottom half of the figure). The first microbatch writes the gemm's fp32 accumulator straight out with `mm(out_dtype=grad_dtype)`, and later microbatches add it directly into the running fp32 gradient with `addmm(out_dtype=grad_dtype, out=param.grad)`. No downcast, no upcast, no temporary. Please look at the [mxfp8 blog](https://docs.pytorch.org/devlogs/distributed/2026-11-12-mxfp8-in-torchtitan/) for more background on PP + FSDP composability.
+We own the backward, so we simply never downcast (the bottom half of the figure). The first microbatch writes the gemm's fp32 accumulator straight out with `mm(out_dtype=grad_dtype)`, and later microbatches add it directly into the running fp32 gradient with `addmm(out_dtype=grad_dtype, out=param.grad)`. No downcast, no upcast, no temporary. For more background, see the posts on [weight and gradient dtypes](https://docs.pytorch.org/devlogs/distributed/2026-12-14-weight-and-gradient-dtypes-fsdp2-pp/) (`param.grad_dtype`), [fused in-place gradient accumulation](https://docs.pytorch.org/devlogs/distributed/2026-12-16-fused-inplace-grad-accumulation-in-torchtitan/) (`addmm` into `.grad`) and [MXFP8](https://docs.pytorch.org/devlogs/distributed/2026-11-12-mxfp8-in-torchtitan/) (PP + FSDP composability).
 
 ## Putting It Together - RouterGateLinear
 
@@ -138,7 +138,7 @@ Ok, back to the Router and LM head. We have all the pieces now, so let's assembl
 
 *Figure 10: Our Function so far: bf16 forward, BF16x9 backward.*
 
-This is roughly what `RouterGateLinear` did for the Router, with a global `fp32_precision="bfx9"` setting for the backward gemms. A big step up from the simple version, but the backward still runs 9 gemms per gradient.
+This is roughly what `RouterGateLinear` did for the Router, with a global `fp32_precision="bfx9"` setting for the backward gemms, except that it still rounded wgrad to bf16. A big step up from the simple version, but the backward still runs 9 gemms per gradient.
 
 One catch here is that the emulation trick in the backward requires both inputs to be fp32, so `W` and `x` get upcasted first (the UPCAST steps in Figure 10). Can we do better?
 
@@ -155,7 +155,7 @@ So to be accurate, we just need 3 gemms instead of 9. We call the three pieces `
 **What are the trade-offs of adding `lo`?** Each value of `dx` is a sum of many products. Every time the gemm adds one in fp32, the sum is rounded and picks up a little error. Add enough products, and this accumulation error is larger than the accuracy that `lo` would bring. Therefore:
 
 - **Router: 3 gemms** (`hi+mid+lo`). Each value of `dx` adds up only 128-256 products: the split is its main error, and `lo` cuts it ~7x. On the small router, this is cheap.
-- **LM head: 2 gemms** (`hi+mid`). Each value of `dx` adds up 248k products, and that long fp32 sum loses far more than `lo` adds back. Here `lo` does not improve `dW` error (7.41e-5 vs 7.39e-5) and adds 54 ms to the 145.1 ms microbatch (198.7 vs 145.1 ms, Figure 13).
+- **LM head: 2 gemms** (`hi+mid`). Each value of `dx` adds up 248k products, and that long fp32 sum loses far more than `lo` adds back. Here `lo` improves neither `dx` nor `dW` (`dW` error: 7.41e-5 vs 7.39e-5) and adds 54 ms to the 145.1 ms microbatch (198.7 vs 145.1 ms, Figure 13).
 
 **Round, Don't chop:** We can further improve accuracy a bit by how we cut `dy` into pieces. One way is to truncate: each piece keeps its exact 8 bits, as in Figure 6. A better alternative is to round, which means that `mid` is not exactly the 8 intermediate bits, but the nearest bf16 to what `hi` missed (`dy - hi`). On our LM head's `dW`, this trick reduces the error by 12%.
 
@@ -190,7 +190,7 @@ A few things jump out:
 - With plain autograd, even the fp32 upcast rounds dW back to bf16 (1.68e-3, near the 1.65e-3 floor). Keeping dW in fp32 (the `param.grad_dtype` fix) cuts HiMidLo's dW error **22x**, from 1.65e-3 to 7.39e-5.
 - Against the common approach (`fp32 out, bf16 backward`): our torch implementation of it rounds `dy` to bf16, runs bf16 dgrad and wgrad, and adds wgrad's fp32 accumulator into the fp32 gradient. It takes 98.8 ms, and HiMidLo with 2 gemms takes 145.1 ms: 47% longer, because its dgrad and wgrad do twice the work. We think this is acceptable, since it’s already a small number compared to FP32. In exchange, **HiMidLo's dW error is 18x lower** (7.39e-5 vs 1.35e-3).
 
-End to end, on a different model, Qwen3-30B-A3B (2 nodes x 4 GB300, PP2 x DP4, EP4), switching the fp32 LM head from `CastLinear` to HiMidLo took MFU from 15.3% to 18.8%, i.e. +23% tokens/s, with loss on par. (That run also switched the Router's backward to HiMidLo. It used an early version of the code: two chopped pieces for both layers, and bf16 weight gradients.)
+End to end, on a different model, Qwen3-30B-A3B (2 nodes x 4 GB300, PP2 x DP4, EP4), switching the fp32 LM head from `CastLinear`, which upcast both inputs to fp32 first (Figure 3), to HiMidLo took MFU from 15.3% to 18.8%, i.e. +23% tokens/s, with loss on par. (That run also switched the Router's backward to HiMidLo. It used an early version of the code: two chopped pieces for both layers, and bf16 weight gradients.)
 
 The Router alone moved the needle by just +0.6%, since it already had the bf16 forward. What it gained is precision, which is why it is fp32 in the first place. In a microbenchmark of the Qwen3.5-35B-A3B router, its input gradient matches BF16x9 bit for bit, and its weight gradient now stays in fp32: its error against fp64 drops from 1.66e-3 to 8.1e-6.
 
