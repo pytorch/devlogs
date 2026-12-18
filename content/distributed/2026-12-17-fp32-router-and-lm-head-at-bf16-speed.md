@@ -5,7 +5,7 @@ author: "Felipe Mello (@felipemello1), Animesh Jain (@anijain2305), Driss Guesso
 tags: [torchtitan, distributed, autograd, numerics, mixed-precision, performance, moe, rl]
 ---
 
-> **TL;DR** – LLMs are full of matrix multiplications, but two of them are special: the router and the LM head. These two require fp32 precision, but fp32 matmuls can’t use tensor cores. `HiMidLoLinear` ([torchtitan#4923](https://github.com/pytorch/torchtitan/pull/4923)) gets an fp32 output and close to fp32 gradients out of bf16 matmuls. On one GB300, a training microbatch of the Qwen3.5-27B LM head (16384 tokens in 8 chunks: forward, loss and backward) takes 145.1 ms instead of 1875.2 ms with fp32 matmuls (13x faster). Keeping the weight gradient in fp32 instead of rounding it to bf16 cuts its error 22x, from 1.65e-3 to 7.39e-5.
+> **TL;DR** – LLMs are full of matrix multiplications, but two of them are special: the router and the LM head. These two require fp32 precision, but fp32 matmuls can’t use tensor cores. `HiMidLoLinear` ([torchtitan#4923](https://github.com/pytorch/torchtitan/pull/4923)) gets close to fp32 precision at near-bf16 speed. On Qwen3.5-35B-A3B, the LM head is 13x faster than with fp32 matmuls, and its weight-gradient error is 58x smaller than with a bf16 backward. For the router, it takes 7x less GPU time than fp32 matmuls, and its error is 89x smaller.
 
 ## Background - Why is fp32 Precision Required?
 
@@ -43,7 +43,7 @@ The Router's inputs are bf16. So before all this work, we just converted them to
 
 *Figure 3: The simple version: upcast both inputs and run an fp32 matmul, without tensor cores.*
 
-But as we said, fp32 matmuls can't use tensor cores, and it is slow. [One issue](https://github.com/pytorch/torchtitan/issues/4273) found that the Router, arguably one of the smallest matmuls in the model, ran at just 4% of the GPU's speed-of-light and ate ~8-9% of the training step on B300. The LM head was worse: every forward made an fp32 copy of a 248k x 5120 weight (Qwen3.5) just to feed the slow gemm.
+But as we said, fp32 matmuls can't use tensor cores, and it is slow. [One issue](https://github.com/pytorch/torchtitan/issues/4273) found that the Router, arguably one of the smallest matmuls in the model, ran at just 4% of the GPU's speed-of-light and ate ~8-9% of the training step on B300. The LM head was worse: every forward made an fp32 copy of a 248k x 2048 weight (Qwen3.5-35B-A3B) just to feed the slow gemm.
 
 Note that we were still using `torch.matmul` and letting the autograd engine write the backward for us.
 
@@ -154,10 +154,10 @@ So to be accurate, we just need 3 gemms instead of 9. We call the three pieces `
 
 **What are the trade-offs of adding `lo`?** Each value of `dx` is a sum of many products. Every time the gemm adds one in fp32, the sum is rounded and picks up a little error. Add enough products, and this accumulation error is larger than the accuracy that `lo` would bring. Therefore:
 
-- **Router: 3 gemms** (`hi+mid+lo`). Each value of `dx` adds up only 128-256 products: the split is its main error, and `lo` cuts it ~7x. On the small router, this is cheap.
-- **LM head: 2 gemms** (`hi+mid`). Each value of `dx` adds up 248k products, and that long fp32 sum loses far more than `lo` adds back. Here `lo` improves neither `dx` nor `dW` (`dW` error: 7.41e-5 vs 7.39e-5) and adds 54 ms to the 145.1 ms microbatch (198.7 vs 145.1 ms, Figure 13).
+- **Router: 3 gemms** (`hi+mid+lo`). Each value of `dx` adds up only 256 products, one per expert: the split is its main error, and `lo` cuts it 3.6x. On the small router, this is cheap.
+- **LM head: 2 gemms** (`hi+mid`). Each value of `dx` adds up 248k products, and that long fp32 sum loses far more than `lo` adds back. Here `lo` improves neither `dx` nor `dW` (`dW` error: 2.24e-5 for both) and adds 20 ms to the 60.8 ms microbatch (80.6 vs 60.8 ms, Figure 13).
 
-**Round, Don't chop:** We can further improve accuracy a bit by how we cut `dy` into pieces. One way is to truncate: each piece keeps its exact 8 bits, as in Figure 6. A better alternative is to round, which means that `mid` is not exactly the 8 intermediate bits, but the nearest bf16 to what `hi` missed (`dy - hi`). On our LM head's `dW`, this trick reduces the error by 12%.
+**Round, Don't chop:** We can further improve accuracy a bit by how we cut `dy` into pieces. One way is to truncate: each piece keeps its exact 8 bits, as in Figure 6. A better alternative is to round, which means that `mid` is not exactly the 8 intermediate bits, but the nearest bf16 to what `hi` missed (`dy - hi`). On our LM head's `dW`, this trick reduces the error by 38%.
 
 ```python
 hi  = bf16(dy)             # nearest bf16 to dy
@@ -173,26 +173,29 @@ Owning the backward has another perk: the non-matmul part is ours too. The split
 
 The setup:
 
-- one training microbatch of the Qwen3.5-27B LM head (vocab 248320, hidden 5120)
+- one training microbatch of the Qwen3.5-35B-A3B LM head (vocab 248320, hidden 2048)
 - 16384 tokens in 8 chunks of 2048,
 - forward + cross-entropy + backward,
 - on a single GB300.
 
-Every row keeps the weight gradient in fp32, so the chart compares the matmul methods without plain autograd's bf16 downcast (Figure 9). Errors are measured against exact fp64 gradients. For reference, rounding exact fp64 gradients to bf16 already gives 1.65e-3 for `dW` and 1.66e-3 for `dx`. The logprob error is the mean absolute error of the sampled token's logprob, also against fp64.
+Every row keeps the weight gradient in fp32, so the chart compares the matmul methods without plain autograd's bf16 downcast (Figure 9). Errors are measured against exact fp64 gradients. The logprob error is the mean absolute error of the sampled token's logprob, also against fp64.
 
-![Time, logprob error and dW error for the Qwen3.5-27B LM head on one 16,384-token microbatch on one GB300: upcast plus fp32 gemm 1875.2 ms, HiMidLo with 2 gemms 145.1 ms and dW error 7.39e-5, the common fp32-out bf16-backward approach 98.8 ms and dW error 1.35e-3](/devlogs/images/distributed/himidlo_lm_head_results.png)
+![Time, logprob error and dW error for the Qwen3.5-35B-A3B LM head on one 16,384-token microbatch on one GB300: upcast plus fp32 gemm 765.7 ms, HiMidLo with 2 gemms 60.8 ms and dW error 2.24e-5, the common fp32-out bf16-backward approach 41.0 ms and dW error 1.30e-3](/devlogs/images/distributed/himidlo_lm_head_results.png)
 
 *Figure 13: The LM head on one 16384-token microbatch, with `dW` kept in fp32 in every row: time, logprob error, and `dW` error.*
 
 A few things jump out:
 
-- HiMidLo with 2 gemms (`hi+mid`) is **3.1x faster** than the BF16x9 backward (145.1 vs 456.4 ms), with about the same dW error (7.39e-5 vs 7.03e-5). It is **13x faster** than upcasting to fp32 matmuls (145.1 vs 1875.2 ms).
-- With plain autograd, even the fp32 upcast rounds dW back to bf16 (1.68e-3, near the 1.65e-3 floor). Keeping dW in fp32 (the `param.grad_dtype` fix) cuts HiMidLo's dW error **22x**, from 1.65e-3 to 7.39e-5.
-- Against the common approach (`fp32 out, bf16 backward`): our torch implementation of it rounds `dy` to bf16, runs bf16 dgrad and wgrad, and adds wgrad's fp32 accumulator into the fp32 gradient. It takes 98.8 ms, and HiMidLo with 2 gemms takes 145.1 ms: 47% longer, because its dgrad and wgrad do twice the work. We think this is acceptable, since it’s already a small number compared to FP32. In exchange, **HiMidLo's dW error is 18x lower** (7.39e-5 vs 1.35e-3).
+- HiMidLo with 2 gemms (`hi+mid`) is **3.1x faster** than the BF16x9 backward (60.8 vs 187.6 ms), with a dW error of the same order (2.24e-5 vs 1.77e-5). It is **13x faster** than upcasting to fp32 matmuls (60.8 vs 765.7 ms).
+- Against the common approach (`fp32 out, bf16 backward`): our torch implementation of it rounds `dy` to bf16, runs bf16 dgrad and wgrad, and adds wgrad's fp32 accumulator into the fp32 gradient. It takes 41.0 ms, and HiMidLo with 2 gemms takes 60.8 ms: 48% longer, because its dgrad and wgrad do twice the work. We think this is acceptable, since it’s already a small number compared to FP32. In exchange, **HiMidLo's dW error is 58x lower** (2.24e-5 vs 1.30e-3).
 
 End to end, on a different model, Qwen3-30B-A3B (2 nodes x 4 GB300, PP2 x DP4, EP4), switching the fp32 LM head from `CastLinear`, which upcast both inputs to fp32 first (Figure 3), to HiMidLo took MFU from 15.3% to 18.8%, i.e. +23% tokens/s, with loss on par. (That run also switched the Router's backward to HiMidLo. It used an early version of the code: two chopped pieces for both layers, and bf16 weight gradients.)
 
-The Router alone moved the needle by just +0.6%, since it already had the bf16 forward. What it gained is precision, which is why it is fp32 in the first place. In a microbenchmark of the Qwen3.5-35B-A3B router, its input gradient matches BF16x9 bit for bit, and its weight gradient now stays in fp32: its error against fp64 drops from 1.66e-3 to 8.1e-6.
+The Router alone moved the needle by just +0.6%, since it already had the bf16 forward. What it gained is precision, which is why it is fp32 in the first place. In a microbenchmark of the 40 Qwen3.5-35B-A3B routers (Figure 14), HiMidLo's input gradient matches fp64 on 99.96% of values (99.98% with fp32 matmuls). Its weight gradient now stays in fp32, so its error drops from 1.66e-3 to 1.71e-5. It takes 7x less GPU time than fp32 matmuls (5.4 vs 38.0 ms), and its weight-gradient error is 89x smaller than with a bf16 backward (1.71e-5 vs 1.53e-3).
+
+![GPU time and dW error for the 40 Qwen3.5-35B-A3B router gates on one 16,384-token microbatch on one GB300: upcast plus fp32 gemm 38.0 ms and dW error 1.02e-6, a BF16x9 backward 12.4 ms and 3.58e-7, HiMidLo with 3 gemms 5.4 ms and 1.71e-5, the common fp32-out bf16-backward approach 2.7 ms and 1.53e-3](/devlogs/images/distributed/himidlo_router_results.png)
+
+*Figure 14: The 40 router gates of one 16384-token microbatch, with `dW` kept in fp32 in every row: GPU time and `dW` error. The router gradients include the load-balance loss.*
 
 ## Closing Thoughts
 
