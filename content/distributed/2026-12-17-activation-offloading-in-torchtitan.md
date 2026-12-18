@@ -1,7 +1,7 @@
 ---
 title: "Activation Offloading in TorchTitan"
 date: 2026-12-17
-author: "Animesh Jain (@anijain2305)"
+author: "Animesh Jain (@anijain2305), Tianyu Liu (@tianyu-l)"
 tags: [torchtitan, distributed, activation-offloading, remat, memory, fsdp, performance]
 ---
 
