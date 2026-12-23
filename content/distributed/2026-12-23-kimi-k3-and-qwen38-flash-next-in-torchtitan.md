@@ -24,7 +24,7 @@ Both models landed as standard TorchTitan model abstractions and matched their H
 | Qwen3.8-Flash-Next 125B, 4K | 16 | **10,446** | **442.8** | 259.9 |
 | Qwen4-35B-A3B, 4K | 4 | **17,978** | **368.8** | 258.9 |
 
-K3 results use 33.55M tokens per optimizer step; Flash-Next uses 2M. K3 runs its expert and dense GEMMs, including the attention projections, in MXFP8; only the attention kernels themselves (FA4 and KDA) run in BF16. Flash-Next and Qwen4-35B-A3B run in BF16, so their TFLOP/s are against a lower peak. At 1M, K3 reaches 1.42x Megatron's published 1M number at the same GPUs and tokens/step. Peak memory is out of 276.6 GiB usable per GB300.
+K3 results use 33.55M tokens per optimizer step; Flash-Next uses 2M. K3 runs its expert and dense GEMMs, including the attention projections, in MXFP8; only the attention kernels themselves (FA4 and KDA) run in BF16. Flash-Next and Qwen4-35B-A3B run in BF16, so their TFLOP/s are against a lower peak. At 1M, K3 reaches 1.42× Megatron's published 1M number at the same GPUs and tokens/step. Peak memory is out of 276.6 GiB usable per GB300.
 
 What the two integrations show:
 
@@ -33,13 +33,13 @@ What the two integrations show:
 - Each model needed new work only for unique architectural components and most of the work was concentrated here. They took most of the effort, and they also held most of the performance.
   - AttnRes across pipeline stages, PLE ownership, and sparse-attention metadata.
   - Linear attention variants (KDA and GDN) in Attention Gym which support training/prefill and decode at SOTA performance, batch invariance, and are fully CUDA graphable.
-- **The performance is strong.** K3 holds 1,076-1,165 TFLOP/s/GPU from 4K to 1M context. At 1M it reaches 1.42x Megatron's published number on the same GPUs and tokens per step.
+- **The performance is strong.** K3 holds 1,076–1,165 TFLOP/s/GPU from 4K to 1M context. At 1M it reaches 1.42× Megatron's published number on the same GPUs and tokens per step.
 
 One performance optimization is new beyond the DeepSeek-V3 work earlier in this series:
 
 - **Non-uniform memory policy with activation offloading.** Each region of each layer gets its own policy: keep on GPU, save and offload to host memory, or recompute, chosen by depth and pipeline stage. We ranked candidate regions by **time saved per GiB of GPU memory (ms/GiB)** and spent the memory on the best ones first.
 
-## 1. The two models, and what was new about them
+## Part 1: The two models, and what was new about them
 
 *What makes Kimi K3 and Qwen3.8-Flash-Next different from earlier TorchTitan models, and which parts of the standard model abstractions are already covered.*
 
@@ -49,15 +49,15 @@ One performance optimization is new beyond the DeepSeek-V3 work earlier in this 
 | Token mixing | **69 KDA (linear attention) + 24 gated MLA layers** | **3 GDN layers then 1 QSA layer, repeated** |
 | Residual path | **Attention Residuals**: every sublayer reads a learned softmax over the outputs of all earlier 12-layer blocks | **Gated residuals**: 4 hidden streams; each sublayer reads one mix and writes a gated update to all 4 (97 `GatedResidual` modules) |
 | MoE | LatentMoE: 896 experts, top-16, routed in a 3,584-wide latent space; SiTU-GLU; 2 shared experts | 512 experts, top-10, plus a sigmoid-gated shared expert |
-| Unusual parameters | -- | **PLE**: hashed bigram/trigram table, 320M x 160 rows (51.2B parameters), looked up by raw token IDs |
+| Unusual parameters | — | **PLE**: hashed bigram/trigram table, 320M × 160 rows (51.2B parameters), looked up by raw token IDs |
 
 Every model used the same model abstractions (`torchtitan/models/README.md`): a model folder with `flavors.py`, `model.py`, `sharding.py`, `state_dict_adapter.py` and a README listing verified parallelisms and the HF numerics check. What differed was everything the model abstractions do not cover.
 
 ![Architectures of Kimi K3 and Qwen3.8-Flash-Next](/devlogs/images/distributed/frontier_models_architectures.png)
 
-**Figure 1.** The two architectures. Kimi K3 interleaves 3 KDA layers with 1 gated MLA layer, and each sublayer reads a learned softmax over the outputs of all earlier 12-layer blocks (Attention Residuals); its MoE routes in a 3,584-wide latent space. Qwen3.8-Flash-Next repeats 3 GDN layers and 1 QSA layer, keeps 4 residual streams that each sublayer reads as one gated mix and writes back to with per-stream gates, and adds the PLE lookup at layer 2.
+*Figure 1: The two architectures. Kimi K3 interleaves 3 KDA layers with 1 gated MLA layer, and each sublayer reads a learned softmax over the outputs of all earlier 12-layer blocks (Attention Residuals); its MoE routes in a 3,584-wide latent space. Qwen3.8-Flash-Next repeats 3 GDN layers and 1 QSA layer, keeps 4 residual streams that each sublayer reads as one gated mix and writes back to with per-stream gates, and adds the PLE lookup at layer 2.*
 
-## 2. Making the novel parts compose with the stack
+## Part 2: Making the novel parts compose with the stack
 
 *How we made each model's new components (attention residuals, a 51B embedding table, sparse and linear attention) work with pipeline and context parallelism, FSDP and CUDA graphs.*
 
@@ -69,7 +69,7 @@ With AttnRes, each layer's input depends on *the outputs of all earlier blocks*,
 
 ![Attention Residuals block cache across pipeline stages](/devlogs/images/distributed/frontier_models_attnres_pp_cache.png)
 
-**Figure 2.** Forward pass with 4 ranks and 2 virtual stages each: with the cache, a hop carries at most 3 blocks instead of up to 7. Full design: [PP\_ATTN\_RES\_CACHE.md](https://github.com/pytorch/torchtitan/blob/main/torchtitan/models/kimi_k3/pipeline_parallel/PP_ATTN_RES_CACHE.md).
+*Figure 2: Forward pass with 4 ranks and 2 virtual stages each: with the cache, a hop carries at most 3 blocks instead of up to 7. Full design: [PP\_ATTN\_RES\_CACHE.md](https://github.com/pytorch/torchtitan/blob/main/torchtitan/models/kimi_k3/pipeline_parallel/PP_ATTN_RES_CACHE.md).*
 
 - Megatron-LM, the other public implementation, uses the same idea but does not allow VPP with packed variable-length sequences, which K3 training uses, and pads every hop to the largest delta. TorchTitan supports VPP with packing and sends each hop at its exact size (about 11% less per hop at PP4/VPP2, 27% at PP8/VPP2, computed from the layer layout).
 
@@ -81,19 +81,19 @@ PLE is Flash-Next's lexical memory. At layer 2, each token's bigram and trigram 
 
 ![PLE lookup for one token](/devlogs/images/distributed/frontier_models_ple_lookup.png)
 
-**Figure 3.** PLE for one token: 16 hash heads map its bigram and trigram to 16 rows of the table, and the 2560-wide result is gated into each residual stream.
+*Figure 3: PLE for one token: 16 hash heads map its bigram and trigram to 16 rows of the table, and the 2560-wide result is gated into each residual stream.*
 
 FSDP would all-gather the whole PLE table (95.37 GiB in BF16) for every forward and backward, even though a microbatch reads only about 40 MiB of it. So TorchTitan keeps the table sharded and moves only the rows each batch needs:
 
 - **Sharding.** PLE is a DTensor on the dense mesh, excluded from FSDP. Each DP owner holds a contiguous block of rows (`Shard(0)`), and TP splits their features (`Shard(1)`).
 - **Lookup.** Each rank deduplicates its hash IDs, sends them to the owners in one all-to-all and gets the vectors back. Backward returns the gradients the same way.
-- **Static shapes.** Each owner gets a fixed-size slot of IDs, so the all-to-all can be captured in a CUDA graph. The cost is padding: traffic is 1.03x the minimum at DP16 (16K tokens per GPU) and 4.1x at DP64.
+- **Static shapes.** Each owner gets a fixed-size slot of IDs, so the all-to-all can be captured in a CUDA graph. The cost is padding: traffic is 1.03× the minimum at DP16 (16K tokens per GPU) and 4.1× at DP64.
 - **Memory.** FP32 parameters, gradients and Adam state for the table take 47.68 GiB per owner at DP16.
 - **Trade-offs.** PLE doesn't support deferred FSDP reduction or CPU offload, and under PP the whole table lives on the stage that holds layer 2. The model README compares this design with TorchRec.
 
 ### Static shapes everywhere, for CUDA graphs
 
-Both recipes replay forward and backward as CUDA graphs, which rules out data-dependent shapes. Flash-Next had to give QSA metadata and PLE lookups fixed capacities; K3's Dist-MoE uses fixed-size scratch buffers. Graphs were worth **1.58x** on K3 at 64K (593 -> 939 tok/s/GPU, same recipe eager vs graphed).
+Both recipes replay forward and backward as CUDA graphs, which rules out data-dependent shapes. Flash-Next had to give QSA metadata and PLE lookups fixed capacities; K3's Dist-MoE uses fixed-size scratch buffers. Graphs were worth **1.58×** on K3 at 64K (593 → 939 tok/s/GPU, same recipe eager vs graphed).
 
 ### Attention and Context Parallelism
 
@@ -116,17 +116,21 @@ We have two variants of the kernels:
 - Paging-aware chunk kernel (which writes directly into vLLM state cache) for prefill: **0.48 ms** for 16K tokens (vLLM: 1.52 ms).
 - Recurrent decode at K3's 96 heads: **0.52 ms** at 256 requests (vLLM: 0.59 ms).
 
-![KDA prefill and decode kernel performance](/devlogs/images/distributed/frontier_models_kda_kernels.png)
+![KDA, Kimi K3 shape: 96 heads, head dim 128 (B200, BF16)](/devlogs/images/distributed/frontier_models_kda_kernels.png)
+
+*Figure 4: KDA, Kimi K3 shape: 96 heads, head dim 128 (B200, BF16).*
 
 **GDN (Qwen3.8-Flash-Next, shared with Qwen3.5)**
 
 - **cuDNN chunk kernels on Blackwell:** **1.85 ms** forward+backward, 16K packed tokens (16 QK / 48 V heads)
-- Paging-aware prefill: **1.34 ms** for 64K tokens packed as 16 x 4K (vLLM: 1.76 ms).
+- Paging-aware prefill: **1.34 ms** for 64K tokens packed as 16 × 4K (vLLM: 1.76 ms).
 - Recurrent decode: **0.29 ms** at 256 requests (vLLM: 0.31 ms).
 - `in_proj` is fused + grouped by key head: decode step 9.03 → **7.76 ms** (-14%)
 - FULL CUDA graphs in the generator: 2K-token prefill 687 → **39 ms**.
 
-![GDN prefill and decode kernel performance](/devlogs/images/distributed/frontier_models_gdn_kernels.png)
+![GDN, Qwen3.8-Flash-Next shape: 16 QK / 48 V heads, head dim 128 (B200, BF16)](/devlogs/images/distributed/frontier_models_gdn_kernels.png)
+
+*Figure 5: GDN, Qwen3.8-Flash-Next shape: 16 QK / 48 V heads, head dim 128 (B200, BF16).*
 
 #### Batch invariance for linear attention
 
@@ -138,14 +142,16 @@ We support batch invariance for many attention variants (see [here](https://even
 
 For KDA, we make decode reproduce the chunk kernel. Each vLLM state slot keeps the state at the last complete 64-token boundary plus the tokens since then (the current partial state). A decode step appends its token, reruns the chunk kernel over that partial window, and keeps the last row. When the window reaches 64 tokens, the new boundary state is saved.
 
-![Decode algorithm with the chunked kernel](/devlogs/images/distributed/frontier_models_chunk_replay_decode.png)
+![Decode algorithm with chunked kernel](/devlogs/images/distributed/frontier_models_chunk_replay_decode.png)
 
-For long-context RL, chunk replay is the faster scheme: with 32K-token prompts, KDA spends **1.6–2.1x** less time per RL step than with recurrent alignment (**2.0–2.4x** with reference and old-policy logprob passes), because training (**1.8x**) and prefill (**2.7x**) dominate and stay on the chunk kernel.
+*Figure 6: Decode algorithm with chunked kernel.*
+
+For long-context RL, chunk replay is the faster scheme: with 32K-token prompts, KDA spends **1.6–2.1×** less time per RL step than with recurrent alignment (**2.0–2.4×** with reference and old-policy logprob passes), because training (**1.8×**) and prefill (**2.7×**) dominate and stay on the chunk kernel.
 
 #### Gated MLA (K3)
 
 - FA4 causal varlen is **+13.1%** faster than Flex at 1M (260 → 294 tok/s/GPU)
-- K/V assembly with `local_compile` → 3.3x speedup
+- K/V assembly with `local_compile` → 3.3× speedup
 - Offloading core attention to host memory instead of recomputing increased throughput by 6.3% at 1M
 
 #### Sparse Attention (QSA for Qwen 3.8-Flash-Next)
@@ -161,10 +167,12 @@ Attention Gym provides training/prefill as well as decode kernels that are pagin
 
 - Sparse attention kernel: **3.5 ms** forward+backward at 4K tokens (24 Q / 2 KV heads, head dim 256, 2,048 selected tokens per query) vs 4.3 ms for SDPA on the same selections; **199 ms** vs 1,127 ms at 64K (GB300).
 - **Document-aware indexer:** `lightning_indexer` scores only blocks a query's document can reach, 1,280 of 4,096 at 16K tokens.
-- Paged sparse decode on vLLM's KV pages: **57 us** per layer for 64 decodes at 2K context, **58 us** at 16K (vLLM: 63 us and 64 us, with the output gate fused into its kernel; our separate gate multiply is 5 us).
+- Paged sparse decode on vLLM's KV pages: **57 µs** per layer for 64 decodes at 2K context, **58 µs** at 16K (vLLM: 63 µs and 64 µs, with the output gate fused into its kernel; our separate gate multiply is 5 µs).
 - **Compressed indexer cache:** one pooled key per 4 tokens, plus a ring buffer for the unfinished block.
 
-![QSA training and decode kernel performance](/devlogs/images/distributed/frontier_models_qsa_kernels.png)
+![Sparse attention (QSA), Qwen3.8-Flash-Next shape: 24 Q / 2 KV heads, head dim 256 (GB300, BF16)](/devlogs/images/distributed/frontier_models_qsa_kernels.png)
+
+*Figure 7: Sparse attention (QSA), Qwen3.8-Flash-Next shape: 24 Q / 2 KV heads, head dim 256 (GB300, BF16).*
 
 #### Context parallelism
 
@@ -176,7 +184,7 @@ For Kimi K3, we use Ulysses in TorchTitan. Normally with CP, each GPU holds a sl
 
 ![Ulysses context parallelism with CP = 4](/devlogs/images/distributed/frontier_models_ulysses.png)
 
-**Figure 4.** Ulysses with CP = 4: an all-to-all turns sequence slices into whole-sequence heads, each GPU runs ordinary attention on its heads, and a second all-to-all sends the outputs back.
+*Figure 8: Ulysses with CP = 4: an all-to-all turns sequence slices into whole-sequence heads, each GPU runs ordinary attention on its heads, and a second all-to-all sends the outputs back.*
 
 The alternative strategies include all-gather K/V and selective K/V gather where K/V is moved to queries instead.
 
@@ -186,7 +194,7 @@ Selective K/V gather is similar but each GPU fetches only the K/V its tokens act
 
 We can see that bringing K/V to the queries makes per-GPU memory grow with the full sequence length, so neither of these alternative options scale to a 1M document. In contrast, Ulysses does not depend on every GPU holding all heads’ K/V because it splits the heads across GPUs, which makes it the best approach for K3’s large head count.
 
-## 3. Kimi K3 perf climb on GB300
+## Part 3: Kimi K3 perf climb on GB300
 
 *The best Kimi K3 recipe at each context length from 4K to 1M on 512 GB300, what each optimization was worth, and what we learned.*
 
@@ -196,16 +204,16 @@ Each 512-GB300 run costs about 400 GPU-hours, so we could not try every layout. 
 
 1. **Rank with a roofline model.** An analytic [roofline model](https://shuhuayu.github.io/studies/kimi-k3-roofline.html) of compute, communication and memory (see also [Animesh Jain's](https://anijain2305.github.io/posts/kimi-k3-roofline/)) ranks every layout our stack supports and drops those that exceed GPU or host memory by estimated throughput. At 16K, the roofline model scored about 32,000 combinations of layout and memory policy; the \~13,800 that fit in memory cover 35 distinct layouts (PP/VPP/CP).
 2. **Check memory with a fake-PG dry run** of each top candidate before submitting. A fake process group lets a single GPU run one rank of the 512-GPU job: collectives return without communicating, but the model, tensor shapes and memory allocations are real, so the dry run measures that rank's actual peak memory (except NCCL's own buffers). This caught layouts the model wrongly said would fit, two of them at 1M.
-3. **Measure the few survivors at full scale.** The measured best was the model's #1 or #2 at 4K, 16K, 256K and 1M (20th of 34 at 64K). Measured runs land at 0.52-0.73 of the estimated throughput of the roofline model. In total the search took 67 full-scale runs across the five context lengths (about 26,900 GPU-hours), including tuning the winners' memory policy.
-4. **Climb one change at a time.** Stage 3 picks a layout, then on top of it, each run changes one thing, and a change is kept only if a trace shows why it helped. We stopped when measured throughput reached 0.83-0.97 of the fake-PG compute-only ceiling[^1] (the same recipe with no network), since better communication could win back at most the rest. The rest of this section comes from this stage.
+3. **Measure the few survivors at full scale.** The measured best was the model's #1 or #2 at 4K, 16K, 256K and 1M (20th of 34 at 64K). Measured runs land at 0.52–0.73 of the estimated throughput of the roofline model. In total the search took 67 full-scale runs across the five context lengths (about 26,900 GPU-hours), including tuning the winners' memory policy.
+4. **Climb one change at a time.** Stage 3 picks a layout, then on top of it, each run changes one thing, and a change is kept only if a trace shows why it helped. We stopped when measured throughput reached 0.83–0.97 of the fake-PG compute-only ceiling[^1] (the same recipe with no network), since better communication could win back at most the rest. The rest of this section comes from this stage.
 
 ![The four-stage recipe search at 16K context](/devlogs/images/distributed/frontier_models_recipe_search.png)
 
-**Figure 5.** The recipe search at 16K: the roofline model narrows \~32,000 combinations to 35 ranked layouts, fake-PG dry runs drop the top candidates that would run out of memory, full-scale runs pick the winner, and the winner is then tuned one change at a time.
+*Figure 9: The recipe search at 16K: the roofline model narrows \~32,000 combinations to 35 ranked layouts, fake-PG dry runs drop the top candidates that would run out of memory, full-scale runs pick the winner, and the winner is then tuned one change at a time.*
 
-[^1]: The ceiling is slightly conservative. Fake process groups skip the network, but the copy kernels around each collective still run and can slow compute by about 1-5%, so the true compute-only throughput is a bit higher and the measured ratios slightly overstate how close each recipe is to it.
+[^1]: The ceiling is slightly conservative. Fake process groups skip the network, but the copy kernels around each collective still run and can slow compute by about 1–5%, so the true compute-only throughput is a bit higher and the measured ratios slightly overstate how close each recipe is to it.
 
-Setup: 512 GB300, 33.55M tokens per update (65,536 per GPU), forced round-robin routing, FP32 master weights, optimizer state and gradient reduction with BF16 compute, DistMuon, Dist-MoE with MXFP8 experts, dense MXFP8. Throughput is the median of updates 8-12.
+Setup: 512 GB300, 33.55M tokens per update (65,536 per GPU), forced round-robin routing, FP32 master weights, optimizer state and gradient reduction with BF16 compute, DistMuon, Dist-MoE with MXFP8 experts, dense MXFP8. Throughput is the median of updates 8–12.
 
 ### Climb one change at a time
 
@@ -214,7 +222,7 @@ Gains are consecutive-run deltas on 512 GB300, so each is the lever's value on t
 | Lever | Gain | Context |
 | --- | --- | --- |
 | `CUDA_DEVICE_MAX_CONNECTIONS=32` (PP waits stopped blocking CP collectives on 8 shared hardware queues) | +31% | 64K |
-| CUDA graphs | 1.58x | 64K |
+| CUDA graphs | 1.58× | 64K |
 | Fewer, larger microbatches at PP1 (half the FSDP re-gathers) | +17% | 256K |
 | MLA on FA4 causal varlen instead of Flex | +13.1% | 1M |
 | Dist-MoE with MXFP8 experts and offloaded saved state, vs all-to-all BF16 (bundle) | +12.5% | 1M |
@@ -239,29 +247,29 @@ Rejected: Dist-MoE activation slots at 4K (-2.0% for +67 GiB), VPP4 (= VPP2 or w
 | 256K | PP1 / CP16 / DP32 | 892 | 1,076.0 | 0.920 |
 | 1M | PP1 / CP32 / DP16 | 378 | 1,113.2 | 0.972 |
 
-The same per-GPU load on 256 GB300 reaches 1,753 / 1,509 / 1,244 / 899 tok/s/GPU at 4K / 16K / 64K / 256K. [Megatron's published K3 recipes](https://github.com/NVIDIA/Megatron-LM/issues/6872) match three of our setups in GPU type, GPU count and tokens per step: at 64K on 256 GB300 they report 1,113 tok/s/GPU (ours 1,244, 1.12x), at 256K on 256 GB300 693 (ours 899, 1.30x), and at 1M on 512 GB300 266 (ours 378, 1.42x). We compare tok/s/GPU because Megatron's TFLOP/s (813-878) also counts one MTP layer, about 3.5% more FLOPs per token.
+The same per-GPU load on 256 GB300 reaches 1,753 / 1,509 / 1,244 / 899 tok/s/GPU at 4K / 16K / 64K / 256K. [Megatron's published K3 recipes](https://github.com/NVIDIA/Megatron-LM/issues/6872) match three of our setups in GPU type, GPU count and tokens per step: at 64K on 256 GB300 they report 1,113 tok/s/GPU (ours 1,244, 1.12×), at 256K on 256 GB300 693 (ours 899, 1.30×), and at 1M on 512 GB300 266 (ours 378, 1.42×). We compare tok/s/GPU because Megatron's TFLOP/s (813–878) also counts one MTP layer, about 3.5% more FLOPs per token.
 
 ### What we learned on K3
 
 - **The runtime mattered as much as the model code.** Two of the largest wins at 64K were a hardware-queue setting and a PyTorch P2P fix, not model changes, and both were found by reading traces. The host sends work to the GPU through a fixed number of hardware queues (`CUDA_DEVICE_MAX_CONNECTIONS`, 8 by default), and each queue runs in order. With PP, CP, FSDP and EP communication on separate streams, streams had to share queues, so a pipeline receive waiting for its neighbor stage blocked the CP collectives queued behind it, even though they were ready to run. Raising the limit to 32 gave each stream its own queue: 946 → 1,239 tok/s/GPU (+31%). The P2P fix removes a similar wait: each pipeline hop to the same peer went out as separate NCCL kernels, and the second receive waited behind the first. Sending the hop as one kernel cut stage-0 pipeline waiting from 9.7 to 7.6 s (+4.3%).
 - **Memory policy is per layer and per stage.** The best recipes mix three policies per region (keep on GPU, save and offload to host, recompute), chosen by depth and stage. The last layer at the end of each pipeline chunk (two per PP rank with VPP2) keeps its saves on GPU: its backward starts as soon as the gradient arrives from the next stage, so its reload cannot be prefetched.
 - **Every microbatch pays a fixed cost, so fewer, larger microbatches win.** Some costs are paid once per microbatch, regardless of its size. At PP1, FSDP re-gathers and re-quantizes the weights, reduce-scatters the gradients, and runs the CP collectives for every microbatch. In any layout, so are the pipeline hops, the MoE barrier and CPU launch work. At 256K, 4 microbatches of 16K tokens per GPU (CP16) beat 8 of 8K (CP32) by 17%, and at 4K larger microbatches cut exposed P2P per token by 39% and CPU step time by 21%.
-- **Fake process groups paid for themselves.** `--comm-backend fake` (one process per logical rank, no network) was our memory gate before every 512-GPU job and our compute-only ceiling; measured throughput reaches 0.83-0.97 of it.
-- **Roofline models rank layouts well but overestimate throughput.** The ranking held at every context length except 64K, but measured runs land at 0.52-0.73 of the model. A 4K trace shows where the gap goes, about 15 s per step on one pipeline stage: the model ignores non-matmul kernels (7.1 s, 3.8 s of it AttnRes), assumes MXFP8 GEMMs run at peak (they ran at about 50%, 3.1 s), assumes perfect overlap (1.6 s of exposed communication), and leaves out the host gap before each CUDA graph replay (1.7 s) and the wait on the cross-stage grad-norm all-reduce (1.6 s).
+- **Fake process groups paid for themselves.** `--comm-backend fake` (one process per logical rank, no network) was our memory gate before every 512-GPU job and our compute-only ceiling; measured throughput reaches 0.83–0.97 of it.
+- **Roofline models rank layouts well but overestimate throughput.** The ranking held at every context length except 64K, but measured runs land at 0.52–0.73 of the model. A 4K trace shows where the gap goes, about 15 s per step on one pipeline stage: the model ignores non-matmul kernels (7.1 s, 3.8 s of it AttnRes), assumes MXFP8 GEMMs run at peak (they ran at about 50%, 3.1 s), assumes perfect overlap (1.6 s of exposed communication), and leaves out the host gap before each CUDA graph replay (1.7 s) and the wait on the cross-stage grad-norm all-reduce (1.6 s).
 
-## 4. Qwen3.8-Flash-Next perf climb on GB300
+## Part 4: Qwen3.8-Flash-Next perf climb on GB300
 
 *How Flash-Next went from 200 to 442.8 TFLOP/s/GPU on 16 GB300, and why a small, wide MoE model needs different optimizations than K3.*
 
-We searched for recipes the same way as for K3 (Section 3): Flash-Next's memory and roofline models narrowed 660 layouts to 134 that fit, and measurement picked from that shortlist.
+We searched for recipes the same way as for K3 (Part 3): Flash-Next's memory and roofline models narrowed 660 layouts to 134 that fit, and measurement picked from that shortlist.
 
-Setup: 16 GB300 (4 nodes), 125B-A6B text, FSDP16 + EP16, Dist-MoE with one CUDA graph for forward/backward, full remat, DistMuon, C4. TFLOP/s/GPU averaged over steps 4-30.
+Setup: 16 GB300 (4 nodes), 125B-A6B text, FSDP16 + EP16, Dist-MoE with one CUDA graph for forward/backward, full remat, DistMuon, C4. TFLOP/s/GPU averaged over steps 4–30.
 
 | Tokens/step | TFLOP/s/GPU | Main changes |
 | --- | --- | --- |
-| 256K | 200.0 -> 259.5 (+30%) | Compile the gated-residual read/write (+9.1%); keep the QSA indexer teacher out of remat (+7.7%); uniform 128-row DistMuon blocks for GDN `in_proj` (+7.3%); Dist-MoE activation slots 0.5 (+2.9%) |
-| 2M | 259.5 -> 418.2 (round-robin; 378.5 with the learned router) | 2M tokens/step; compiled indexer scores; fused gated-residual read; fused QSA teacher kernel (+9.0%); GDN `in_proj` split, bitwise (+2.5%) |
-| 2M | 417.5 -> 442.8 (round-robin) | Starting from the recipe on main: Dist-MoE scratch 4.0 -> 1.0 plus activation slots; fused residual-gradient read; 4 x 32K microbatches; block-input offload funding more slots |
+| 256K | 200.0 → 259.5 (+30%) | Compile the gated-residual read/write (+9.1%); keep the QSA indexer teacher out of remat (+7.7%); uniform 128-row DistMuon blocks for GDN `in_proj` (+7.3%); Dist-MoE activation slots 0.5 (+2.9%) |
+| 2M | 259.5 → 418.2 (round-robin; 378.5 with the learned router) | 2M tokens/step; compiled indexer scores; fused gated-residual read; fused QSA teacher kernel (+9.0%); GDN `in_proj` split, bitwise (+2.5%) |
+| 2M | 417.5 → 442.8 (round-robin) | Starting from the recipe on main: Dist-MoE scratch 4.0 → 1.0 plus activation slots; fused residual-gradient read; 4 × 32K microbatches; block-input offload funding more slots |
 
 The recipe on main (`qwen38_flash_next_125b_dist_moe`) runs at 379 TFLOP/s/GPU with the learned router and 416 (16.7% MFU) with round-robin routing, and reproduced at 417.2 TFLOP/s/GPU on a second GB300 cluster.
 
@@ -271,21 +279,21 @@ The recipe on main (`qwen38_flash_next_125b_dist_moe`) runs at 379 TFLOP/s/GPU w
 - **Most early wins came from compile regions and remat placement**, not new kernels: +9.1%, +7.7% and +7.3% before any hand-written kernel.
 - **Report learned and forced-balanced routing side by side.** The \~10% gap is the MoE load-imbalance tax (the Dist-MoE barrier waits for the busiest rank) and shows where to optimize next.
 
-## 5. Qwen3.8-Flash-Next RL Performance
+## Part 5: Qwen3.8-Flash-Next RL Performance
 
 *How Flash-Next runs in RL on 52 GB300, where the step time goes (mostly generation), and which generator optimizations cut the decode step by 36%.*
 
-Setup: 52 GB300 (13 hosts), Qwen3.8-Flash-Next 125B-A6B loaded from the HF checkpoint, DAPO-Math-17k with the DAPO grader (+1 / -1), DAPO loss (ratio clip 0.2 / 0.28, no KL), AdamW at lr 1e-6, 16 prompts x 8 samples per step, temperature 0.8, up to 16,384 response tokens. The PLE table and QSA indexer are frozen. Trainer and generators share the model code.
+Setup: 52 GB300 (13 hosts), Qwen3.8-Flash-Next 125B-A6B loaded from the HF checkpoint, DAPO-Math-17k with the DAPO grader (+1 / -1), DAPO loss (ratio clip 0.2 / 0.28, no KL), AdamW at lr 1e-6, 16 prompts × 8 samples per step, temperature 0.8, up to 16,384 response tokens. The PLE table and QSA indexer are frozen. Trainer and generators share the model code.
 
 | Role | Layout |
 | --- | --- |
-| Trainer (32 GPUs) | FSDP 2 x TP 2 (SP) x PP 8, Interleaved1F1B with 16 microbatches, EP 4; Dist-MoE with BF16 experts; full remat; 20,480 tokens per microbatch per DP rank |
-| Generators (2 x 8 GPUs) | vLLM DP 8 / TP 1 / EP 8 (QSA's 2 KV heads cap TP at 2); Dist-MoE inference runtime; FULL CUDA graphs for decode and mixed prefill + decode steps; `max_num_batched_tokens` 8,192 |
+| Trainer (32 GPUs) | FSDP 2 × TP 2 (SP) × PP 8, Interleaved1F1B with 16 microbatches, EP 4; Dist-MoE with BF16 experts; full remat; 20,480 tokens per microbatch per DP rank |
+| Generators (2 × 8 GPUs) | vLLM DP 8 / TP 1 / EP 8 (QSA's 2 KV heads cap TP at 2); Dist-MoE inference runtime; FULL CUDA graphs for decode and mixed prefill + decode steps; `max_num_batched_tokens` 8,192 |
 | Controller (1 host) | Default async scheduling: 32 groups in flight; the trainer takes groups as they finish (greedy batcher) and drops none |
 
 ### Performance breakdown
 
-Steps 3-32 of a 40-step run. Trained tokens are the prompt + response tokens of trained samples.
+Steps 3–32 of a 40-step run. Trained tokens are the prompt + response tokens of trained samples.
 
 | Metric | Value |
 | --- | --- |
@@ -314,10 +322,10 @@ Decode-step numbers are from a local benchmark. 48 layers on 4 GB300 (DP 4 / EP 
 | PLE per-request n-gram history moved out of vLLM's KV cache into a model-owned buffer keyed by the GDN state slot; QSA prefill plan compiled with dynamic shapes; shared expert on a side CUDA stream | -6% (CPU time per step -62%) |
 | FULL CUDA graphs for mixed prefill + decode steps, not only pure decode steps | steps where new prompts arrive -91%; steady decode unchanged |
 | Dist-MoE inference stack + generator `max_num_batched_tokens` default | -18% (routing kernels -64%, expert GEMMs -12%, plus PDL overlapping adjacent kernel launches) |
-| Softmax + top-k router in one launch (42-51 -> 12-14 us per layer) and Dist-MoE padded-route mask in one launch (389 -> 102 us over 48 layers), both bitwise | -8% |
+| Softmax + top-k router in one launch (42–51 → 12–14 µs per layer) and Dist-MoE padded-route mask in one launch (389 → 102 µs over 48 layers), both bitwise | -8% |
 | GDN `in_proj` split reads the projection outputs in place instead of copying | -3% |
-| GatedResidual activations in one launch (13.4 -> 4.1 us) and one-kernel QSA indexer cache update, both bitwise | -6% |
-| Structured logger keeps its listener thread after vLLM's `logging.config.dictConfig` | generator busy time +14%; removes a 0.5-3 s stall on every generator rank about every 45 s (in the MAST run) |
+| GatedResidual activations in one launch (13.4 → 4.1 µs) and one-kernel QSA indexer cache update, both bitwise | -6% |
+| Structured logger keeps its listener thread after vLLM's `logging.config.dictConfig` | generator busy time +14%; removes a 0.5–3 s stall on every generator rank about every 45 s (in the MAST run) |
 
 ### What we learned on Flash-Next RL
 
@@ -326,6 +334,6 @@ Decode-step numbers are from a local benchmark. 48 layers on 4 GB300 (DP 4 / EP 
 - **CUDA graphs must cover mixed prefill + decode steps.** With async rollouts new prompts arrive constantly; FULL graphs for those steps cut them by 91%.
 - **Most decode-step savings came from the work around the kernels, not the kernels.** We optimized the following:
   - QSA indexer: 141 small kernels per layer → one compiled region (87% fewer kernels, indexer -81%).
-  - MoE router: we implemented a fused softmax top-k router kernel that does the softmax over 512 experts, top-10 pick, renormalization and routing map, instead of running them as separate kernels after the gate GEMM. This cut router time per layer by \~72% (42-51 → 12-14 us), bitwise identical.
-  - Dist-MoE padding mask: CUDA graphs pad each decode step to a fixed batch (e.g. 61 real tokens run as 64 rows), and padding rows must not reach the experts. Two `masked_fill` calls (4 kernels per layer) became one fused kernel, bitwise identical (389 → 102 us per decode step).
+  - MoE router: we implemented a fused softmax top-k router kernel that does the softmax over 512 experts, top-10 pick, renormalization and routing map, instead of running them as separate kernels after the gate GEMM. This cut router time per layer by \~72% (42–51 → 12–14 µs), bitwise identical.
+  - Dist-MoE padding mask: CUDA graphs pad each decode step to a fixed batch (e.g. 61 real tokens run as 64 rows), and padding rows must not reach the experts. Two `masked_fill` calls (4 kernels per layer) became one fused kernel, bitwise identical (389 → 102 µs per decode step).
   - vLLM metadata: keeping PLE history in vLLM's KV cache split the model into 73 KV-cache groups, each rebuilding attention metadata on CPU. Instead, we implemented a model-owned buffer which cuts CPU time per step by 62%.
