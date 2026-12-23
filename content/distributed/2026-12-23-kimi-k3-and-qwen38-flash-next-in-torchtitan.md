@@ -53,7 +53,7 @@ One performance optimization is new beyond the DeepSeek-V3 work earlier in this 
 
 Every model used the same model abstractions (`torchtitan/models/README.md`): a model folder with `flavors.py`, `model.py`, `sharding.py`, `state_dict_adapter.py` and a README listing verified parallelisms and the HF numerics check. What differed was everything the model abstractions do not cover.
 
-![Architectures of Kimi K3 and Qwen3.8-Flash-Next](/devlogs/images/distributed/frontier_models_architectures.png)
+![Architectures of Kimi K3 and Qwen3.8-Flash-Next](/static/images/distributed/frontier_models_architectures.png)
 
 *Figure 1: The two architectures. Kimi K3 interleaves 3 KDA layers with 1 gated MLA layer, and each sublayer reads a learned softmax over the outputs of all earlier 12-layer blocks (Attention Residuals); its MoE routes in a 3,584-wide latent space. Qwen3.8-Flash-Next repeats 3 GDN layers and 1 QSA layer, keeps 4 residual streams that each sublayer reads as one gated mix and writes back to with per-stream gates, and adds the PLE lookup at layer 2.*
 
@@ -67,7 +67,7 @@ With AttnRes, each layer's input depends on *the outputs of all earlier blocks*,
 
 - Each rank caches the blocks it has already seen, so an interleaved (VPP) hop only sends the blocks the receiver lacks, at the exact width of each hop.
 
-![Attention Residuals block cache across pipeline stages](/devlogs/images/distributed/frontier_models_attnres_pp_cache.png)
+![Attention Residuals block cache across pipeline stages](/static/images/distributed/frontier_models_attnres_pp_cache.png)
 
 *Figure 2: Forward pass with 4 ranks and 2 virtual stages each: with the cache, a hop carries at most 3 blocks instead of up to 7. Full design: [PP\_ATTN\_RES\_CACHE.md](https://github.com/pytorch/torchtitan/blob/main/torchtitan/models/kimi_k3/pipeline_parallel/PP_ATTN_RES_CACHE.md).*
 
@@ -79,7 +79,7 @@ Next, we plan to generalize this into a pipeline parallel design for any model w
 
 PLE is Flash-Next's lexical memory. At layer 2, each token's bigram and trigram are hashed into 16 rows of a 51.2B-parameter table, and the looked-up vectors are gated into the residual streams. This reads raw token IDs, not hidden states.
 
-![PLE lookup for one token](/devlogs/images/distributed/frontier_models_ple_lookup.png)
+![PLE lookup for one token](/static/images/distributed/frontier_models_ple_lookup.png)
 
 *Figure 3: PLE for one token: 16 hash heads map its bigram and trigram to 16 rows of the table, and the 2560-wide result is gated into each residual stream.*
 
@@ -116,7 +116,7 @@ We have two variants of the kernels:
 - Paging-aware chunk kernel (which writes directly into vLLM state cache) for prefill: **0.48 ms** for 16K tokens (vLLM: 1.52 ms).
 - Recurrent decode at K3's 96 heads: **0.52 ms** at 256 requests (vLLM: 0.59 ms).
 
-![KDA, Kimi K3 shape: 96 heads, head dim 128 (B200, BF16)](/devlogs/images/distributed/frontier_models_kda_kernels.png)
+![KDA, Kimi K3 shape: 96 heads, head dim 128 (B200, BF16)](/static/images/distributed/frontier_models_kda_kernels.png)
 
 *Figure 4: KDA, Kimi K3 shape: 96 heads, head dim 128 (B200, BF16).*
 
@@ -128,7 +128,7 @@ We have two variants of the kernels:
 - `in_proj` is fused + grouped by key head: decode step 9.03 → **7.76 ms** (-14%)
 - FULL CUDA graphs in the generator: 2K-token prefill 687 → **39 ms**.
 
-![GDN, Qwen3.8-Flash-Next shape: 16 QK / 48 V heads, head dim 128 (B200, BF16)](/devlogs/images/distributed/frontier_models_gdn_kernels.png)
+![GDN, Qwen3.8-Flash-Next shape: 16 QK / 48 V heads, head dim 128 (B200, BF16)](/static/images/distributed/frontier_models_gdn_kernels.png)
 
 *Figure 5: GDN, Qwen3.8-Flash-Next shape: 16 QK / 48 V heads, head dim 128 (B200, BF16).*
 
@@ -142,7 +142,7 @@ We support batch invariance for many attention variants (see [here](https://even
 
 For KDA, we make decode reproduce the chunk kernel. Each vLLM state slot keeps the state at the last complete 64-token boundary plus the tokens since then (the current partial state). A decode step appends its token, reruns the chunk kernel over that partial window, and keeps the last row. When the window reaches 64 tokens, the new boundary state is saved.
 
-![Decode algorithm with chunked kernel](/devlogs/images/distributed/frontier_models_chunk_replay_decode.png)
+![Decode algorithm with chunked kernel](/static/images/distributed/frontier_models_chunk_replay_decode.png)
 
 *Figure 6: Decode algorithm with chunked kernel.*
 
@@ -170,7 +170,7 @@ Attention Gym provides training/prefill as well as decode kernels that are pagin
 - Paged sparse decode on vLLM's KV pages: **57 µs** per layer for 64 decodes at 2K context, **58 µs** at 16K (vLLM: 63 µs and 64 µs, with the output gate fused into its kernel; our separate gate multiply is 5 µs).
 - **Compressed indexer cache:** one pooled key per 4 tokens, plus a ring buffer for the unfinished block.
 
-![Sparse attention (QSA), Qwen3.8-Flash-Next shape: 24 Q / 2 KV heads, head dim 256 (GB300, BF16)](/devlogs/images/distributed/frontier_models_qsa_kernels.png)
+![Sparse attention (QSA), Qwen3.8-Flash-Next shape: 24 Q / 2 KV heads, head dim 256 (GB300, BF16)](/static/images/distributed/frontier_models_qsa_kernels.png)
 
 *Figure 7: Sparse attention (QSA), Qwen3.8-Flash-Next shape: 24 Q / 2 KV heads, head dim 256 (GB300, BF16).*
 
@@ -182,7 +182,7 @@ We first compute local summaries. Each GPU summarizes how its sequence slice tra
 
 For Kimi K3, we use Ulysses in TorchTitan. Normally with CP, each GPU holds a slice of the sequence for all heads. Ulysses uses an all-to-all so that each GPU instead holds the whole sequence for some heads. Since heads are independent, each GPU runs regular FA4 varlen attention on its heads as if there were no CP, and a second all-to-all sends the outputs back. Each GPU holds only 1/CP of the K/V, and its traffic shrinks as CP grows. The limit is that each GPU must hold whole heads, so CP has to divide K3's 96 heads: CP32 works but CP64 does not, which is why our 1M recipe runs Ulysses at CP32.
 
-![Ulysses context parallelism with CP = 4](/devlogs/images/distributed/frontier_models_ulysses.png)
+![Ulysses context parallelism with CP = 4](/static/images/distributed/frontier_models_ulysses.png)
 
 *Figure 8: Ulysses with CP = 4: an all-to-all turns sequence slices into whole-sequence heads, each GPU runs ordinary attention on its heads, and a second all-to-all sends the outputs back.*
 
@@ -207,7 +207,7 @@ Each 512-GB300 run costs about 400 GPU-hours, so we could not try every layout. 
 3. **Measure the few survivors at full scale.** The measured best was the model's #1 or #2 at 4K, 16K, 256K and 1M (20th of 34 at 64K). Measured runs land at 0.52–0.73 of the estimated throughput of the roofline model. In total the search took 67 full-scale runs across the five context lengths (about 26,900 GPU-hours), including tuning the winners' memory policy.
 4. **Climb one change at a time.** Stage 3 picks a layout, then on top of it, each run changes one thing, and a change is kept only if a trace shows why it helped. We stopped when measured throughput reached 0.83–0.97 of the fake-PG compute-only ceiling[^1] (the same recipe with no network), since better communication could win back at most the rest. The rest of this section comes from this stage.
 
-![The four-stage recipe search at 16K context](/devlogs/images/distributed/frontier_models_recipe_search.png)
+![The four-stage recipe search at 16K context](/static/images/distributed/frontier_models_recipe_search.png)
 
 *Figure 9: The recipe search at 16K: the roofline model narrows \~32,000 combinations to 35 ranked layouts, fake-PG dry runs drop the top candidates that would run out of memory, full-scale runs pick the winner, and the winner is then tuned one change at a time.*
 
