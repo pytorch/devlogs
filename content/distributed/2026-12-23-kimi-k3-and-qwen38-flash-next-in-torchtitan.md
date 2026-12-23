@@ -321,11 +321,11 @@ Decode-step numbers are from a local benchmark. 48 layers on 4 GB300 (DP 4 / EP 
 | Indexer cache writes as indexed stores in the compiled region; precomputed indexer weights; per-step metadata math moved into the metadata builder | indexer -24% |
 | PLE per-request n-gram history moved out of vLLM's KV cache into a model-owned buffer keyed by the GDN state slot; QSA prefill plan compiled with dynamic shapes; shared expert on a side CUDA stream | -6% (CPU time per step -62%) |
 | FULL CUDA graphs for mixed prefill + decode steps, not only pure decode steps | steps where new prompts arrive -91%; steady decode unchanged |
-| Dist-MoE inference stack + generator `max_num_batched_tokens` default (#5952) | -18% (routing kernels -64%, expert GEMMs -12%, plus PDL overlapping adjacent kernel launches) |
+| Dist-MoE inference stack + generator `max_num_batched_tokens` default | -18% (routing kernels -64%, expert GEMMs -12%, plus PDL overlapping adjacent kernel launches) |
 | Softmax + top-k router in one launch (42-51 -> 12-14 us per layer) and Dist-MoE padded-route mask in one launch (389 -> 102 us over 48 layers), both bitwise | -8% |
 | GDN `in_proj` split reads the projection outputs in place instead of copying | -3% |
-| GatedResidual activations in one launch (13.4 -> 4.1 us) and one-kernel QSA indexer cache update (attention-gym #972), both bitwise | -6% |
-| Structured logger keeps its listener thread after vLLM's `logging.config.dictConfig` (#6391) | generator busy time +14%; removes a 0.5-3 s stall on every generator rank about every 45 s (in the MAST run) |
+| GatedResidual activations in one launch (13.4 -> 4.1 us) and one-kernel QSA indexer cache update, both bitwise | -6% |
+| Structured logger keeps its listener thread after vLLM's `logging.config.dictConfig` | generator busy time +14%; removes a 0.5-3 s stall on every generator rank about every 45 s (in the MAST run) |
 
 ### What we learned on Flash-Next RL
 
