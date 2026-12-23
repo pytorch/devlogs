@@ -1,5 +1,5 @@
 ---
-title: "Model support: what Kimi K3 and Qwen3.8-Flash-Next show about TorchTitan's support for frontier models"
+title: "Kimi K3 and Qwen3.8-Flash-Next in TorchTitan"
 date: 2026-12-23
 author: "Shuhua Yu (@shuhuayu), Angel Li (@liangel-02)"
 tags: [torchtitan, distributed, kimi-k3, qwen, moe, linear-attention, sparse-attention, context-parallelism, rl, performance]
@@ -30,7 +30,7 @@ What the two integrations show:
 
 - **New architectures fit the standard model abstractions.** Hybrid linear/sparse attention, residuals across depth, a 51.2B-parameter n-gram table, and latent MoE all went into the usual model-folder layout.
 - **The shared stack carries over to new models.** Each model mostly reused existing components: parallelisms, Dist-MoE, MXFP8, compile, CUDA graphs and memory policies.
-- Each model needed new work only for unique architectural components and most of the work was concentrated here. They took most of the effort, and they also held most of the performance.
+- **Each model needed new work only for unique architectural components**, and most of the work was concentrated here. They took most of the effort, and they also held most of the performance.
   - AttnRes across pipeline stages, PLE ownership, and sparse-attention metadata.
   - Linear attention variants (KDA and GDN) in Attention Gym which support training/prefill and decode at SOTA performance, batch invariance, and are fully CUDA graphable.
 - **The performance is strong.** K3 holds 1,076-1,165 TFLOP/s/GPU from 4K to 1M context. At 1M it reaches 1.42x Megatron's published number on the same GPUs and tokens per step.
@@ -39,9 +39,7 @@ One performance optimization is new beyond the DeepSeek-V3 work earlier in this 
 
 - **Non-uniform memory policy with activation offloading.** Each region of each layer gets its own policy: keep on GPU, save and offload to host memory, or recompute, chosen by depth and pipeline stage. We ranked candidate regions by **time saved per GiB of GPU memory (ms/GiB)** and spent the memory on the best ones first.
 
-## 1. The two models, and what was new about them
-
-*What makes Kimi K3 and Qwen3.8-Flash-Next different from earlier TorchTitan models, and which parts of the standard model abstractions are already covered.*
+## The two models and what was new about them
 
 |  | Kimi K3 | Qwen3.8-Flash-Next |
 | --- | --- | --- |
@@ -57,9 +55,7 @@ Every model used the same model abstractions (`torchtitan/models/README.md`): a 
 
 **Figure 1.** The two architectures. Kimi K3 interleaves 3 KDA layers with 1 gated MLA layer, and each sublayer reads a learned softmax over the outputs of all earlier 12-layer blocks (Attention Residuals); its MoE routes in a 3,584-wide latent space. Qwen3.8-Flash-Next repeats 3 GDN layers and 1 QSA layer, keeps 4 residual streams that each sublayer reads as one gated mix and writes back to with per-stream gates, and adds the PLE lookup at layer 2.
 
-## 2. Making the novel parts compose with the stack
-
-*How we made each model's new components (attention residuals, a 51B embedding table, sparse and linear attention) work with pipeline and context parallelism, FSDP and CUDA graphs.*
+## Making the novel parts compose with the stack
 
 ### Attention Residuals across pipeline stages
 
@@ -95,13 +91,13 @@ FSDP would all-gather the whole PLE table (95.37 GiB in BF16) for every forward 
 
 Both recipes replay forward and backward as CUDA graphs, which rules out data-dependent shapes. Flash-Next had to give QSA metadata and PLE lookups fixed capacities; K3's Dist-MoE uses fixed-size scratch buffers. Graphs were worth **1.58x** on K3 at 64K (593 -> 939 tok/s/GPU, same recipe eager vs graphed).
 
-### Attention and Context Parallelism
+## Attention and context parallelism
 
 Full attention's compute grows quadratically with context length. Linear attention keeps a fixed-size state instead, so many new models are hybrids with only a few full-attention layers. K3 uses KDA and Flash-Next uses GDN, both linear attention; Flash-Next also uses QSA, a sparse attention.
 
 We offer our own, native attention kernels reaching SOTA performance in Attention Gym (PyTorch’s annex repo for attention kernels). These kernels support both training and inference as well as batch invariance, aligning with TorchTitan’s goal for a unified codebase. For more, see Driss Guessous's ([@drisspg](https://github.com/drisspg)) posts on [a causality leak in KDA's chunk kernel](https://drisspg.github.io/nuggets/KDA-Future-Token-Leakage) and [CUDA graphs for ragged attention kernels](https://meta-pytorch.org/attention-gym/guides/ragged-cuda-graphs/).
 
-#### Linear attention in Attention Gym
+### Linear attention in Attention Gym
 
 KDA and GDN have a lot of similarities in terms of the gated delta rule so we are able to generalize the implementation and in fact share the same recurrent kernel between the two.
 
@@ -110,7 +106,7 @@ We have two variants of the kernels:
 - **Chunked**, for training and prefill when you process many tokens at a time. It splits each sequence into 64-token chunks, computes attention within each chunk, starting from the previous chunk's state, and updates the state once per chunk (instead of once per token).
 - **Recurrent**, for decode. It advances the state one token at a time and is inference-only (this follows the recurrence relation). KDA decode in RL replays the chunk kernel instead; see Batch invariance below.
 
-##### KDA (Kimi K3)
+#### KDA (Kimi K3)
 
 - **cuDNN chunk kernels on Blackwell:** **2.31 ms** for fwd + bwd, 16K packed tokens (32 heads)
 - Paging-aware chunk kernel (which writes directly into vLLM state cache) for prefill: **0.48 ms** for 16K tokens (vLLM: 1.52 ms).
@@ -120,7 +116,7 @@ We have two variants of the kernels:
 
 **Figure 4.** KDA at the Kimi K3 shape on B200. Left: paged chunk prefill vs vLLM. Right: one-token paged decode, cost per request.
 
-##### GDN (Qwen3.8-Flash-Next, shared with Qwen3.5)
+#### GDN (Qwen3.8-Flash-Next, shared with Qwen3.5)
 
 - **cuDNN chunk kernels on Blackwell:** **1.85 ms** forward+backward, 16K packed tokens (16 QK / 48 V heads)
 - Paging-aware prefill: **1.34 ms** for 64K tokens packed as 16 x 4K (vLLM: 1.76 ms).
@@ -132,7 +128,7 @@ We have two variants of the kernels:
 
 **Figure 5.** GDN at the Qwen3.8-Flash-Next shape on B200. Left: paged chunk prefill vs vLLM. Right: one-token paged decode, cost per request.
 
-#### Batch invariance for linear attention
+### Batch invariance for linear attention
 
 Batch invariance has been a topic of interest in RL — titanRL offers batch invariance as an option for synchronous on-policy RL to guarantee zero bitwise log prob difference between the trainer and generator to minimize noise, maximize debuggability, and support true on-policy RL.
 
@@ -148,13 +144,13 @@ For KDA, we make decode reproduce the chunk kernel. Each vLLM state slot keeps t
 
 For long-context RL, chunk replay is the faster scheme: with 32K-token prompts, KDA spends **1.6–2.1x** less time per RL step than with recurrent alignment (**2.0–2.4x** with reference and old-policy logprob passes), because training (**1.8x**) and prefill (**2.7x**) dominate and stay on the chunk kernel.
 
-#### Gated MLA (K3)
+### Gated MLA (Kimi K3)
 
 - FA4 causal varlen is **+13.1%** faster than Flex at 1M (260 → 294 tok/s/GPU)
 - K/V assembly with `local_compile` → 3.3x speedup
 - Offloading core attention to host memory instead of recomputing increased throughput by 6.3% at 1M
 
-#### Sparse Attention (QSA for Qwen 3.8-Flash-Next)
+### Sparse attention (QSA, Qwen3.8-Flash-Next)
 
 Sparse attention is another way to keep full attention cheap at long context. Each token looks at a subset instead of looking at every earlier token like in dense attention. Token t attends to \[recent window\] + \[tokens chosen by indexer\] + \[sink\].
 
@@ -174,7 +170,7 @@ Attention Gym provides training/prefill as well as decode kernels that are pagin
 
 **Figure 7.** QSA at the Qwen3.8-Flash-Next shape on GB300. Left: training forward + backward vs masked SDPA. Right: paged sparse decode vs vLLM.
 
-#### Context parallelism
+### Context parallelism
 
 For linear attention, you only need the recurrent state at the end of the tokens before it per KDA or GDN layer. So to support CP in Attention Gym, we pass state instead of K/V.
 
@@ -194,9 +190,7 @@ Selective K/V gather is similar but each GPU fetches only the K/V its tokens act
 
 We can see that bringing K/V to the queries makes per-GPU memory grow with the full sequence length, so neither of these alternative options scale to a 1M document. In contrast, Ulysses does not depend on every GPU holding all heads’ K/V because it splits the heads across GPUs, which makes it the best approach for K3’s large head count.
 
-## 3. Kimi K3 perf climb on GB300
-
-*The best Kimi K3 recipe at each context length from 4K to 1M on 512 GB300, what each optimization was worth, and what we learned.*
+## Kimi K3 performance on GB300
 
 ### How we searched for recipes
 
@@ -257,11 +251,9 @@ The same per-GPU load on 256 GB300 reaches 1,753 / 1,509 / 1,244 / 899 tok/s/GPU
 - **Fake process groups paid for themselves.** `--comm-backend fake` (one process per logical rank, no network) was our memory gate before every 512-GPU job and our compute-only ceiling; measured throughput reaches 0.83-0.97 of it.
 - **Roofline models rank layouts well but overestimate throughput.** The ranking held at every context length except 64K, but measured runs land at 0.52-0.73 of the model. A 4K trace shows where the gap goes, about 15 s per step on one pipeline stage: the model ignores non-matmul kernels (7.1 s, 3.8 s of it AttnRes), assumes MXFP8 GEMMs run at peak (they ran at about 50%, 3.1 s), assumes perfect overlap (1.6 s of exposed communication), and leaves out the host gap before each CUDA graph replay (1.7 s) and the wait on the cross-stage grad-norm all-reduce (1.6 s).
 
-## 4. Qwen3.8-Flash-Next perf climb on GB300
+## Qwen3.8-Flash-Next performance on GB300
 
-*How Flash-Next went from 200 to 442.8 TFLOP/s/GPU on 16 GB300, and why a small, wide MoE model needs different optimizations than K3.*
-
-We searched for recipes the same way as for K3 (Section 3): Flash-Next's memory and roofline models narrowed 660 layouts to 134 that fit, and measurement picked from that shortlist.
+We searched for recipes the same way as for K3: Flash-Next's memory and roofline models narrowed 660 layouts to 134 that fit, and measurement picked from that shortlist.
 
 Setup: 16 GB300 (4 nodes), 125B-A6B text, FSDP16 + EP16, Dist-MoE with one CUDA graph for forward/backward, full remat, DistMuon, C4. TFLOP/s/GPU averaged over steps 4-30.
 
@@ -279,9 +271,7 @@ The recipe on main (`qwen38_flash_next_125b_dist_moe`) runs at 379 TFLOP/s/GPU w
 - **Most early wins came from compile regions and remat placement**, not new kernels: +9.1%, +7.7% and +7.3% before any hand-written kernel.
 - **Report learned and forced-balanced routing side by side.** The \~10% gap is the MoE load-imbalance tax (the Dist-MoE barrier waits for the busiest rank) and shows where to optimize next.
 
-## 5. Qwen3.8-Flash-Next RL Performance
-
-*How Flash-Next runs in RL on 52 GB300, where the step time goes (mostly generation), and which generator optimizations cut the decode step by 36%.*
+## Qwen3.8-Flash-Next RL performance
 
 Setup: 52 GB300 (13 hosts), Qwen3.8-Flash-Next 125B-A6B loaded from the HF checkpoint, DAPO-Math-17k with the DAPO grader (+1 / -1), DAPO loss (ratio clip 0.2 / 0.28, no KL), AdamW at lr 1e-6, 16 prompts x 8 samples per step, temperature 0.8, up to 16,384 response tokens. The PLE table and QSA indexer are frozen. Trainer and generators share the model code.
 
